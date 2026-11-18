@@ -8,7 +8,7 @@ type Feature = keyof typeof titles;
 const features = Object.keys(titles) as Feature[];
 const viewId = (feature: Feature) => 'photo-workspace-' + feature;
 const descriptions = {
-  duplicates: 'Compare decoded pictures even when filenames, tags, or ratings differ. Downloads Pillow.',
+  duplicates: 'Find identical pictures or review possible resized, cropped, and adjusted versions. Uses Pillow and OpenCV.',
   people: 'Name faces and review suggestions on other photos. Downloads OpenCV and two face models (about 39 MB of models).',
   semantic: 'Search image content with phrases like “rusty door”. Downloads ONNX Runtime, a tokenizer, and CLIP models (about 156 MB of models).'
 };
@@ -50,8 +50,9 @@ export function registerAdvanced(plugin: PhotoWorkspace): void {
   }
 }
 
-interface Hit { id: number; path: string; key: string; preview: string; guess: string; hash: string; tags: string[]; rating: number; }
+interface Hit { id: number; path: string; key: string; preview: string; guess: string; hash: string; tags: string[]; rating: number; stamp?: string; width?: number; height?: number; reason?: string; }
 class AnalysisView extends ItemView {
+  private duplicateMode = 'exact';
   private fuzz = 50;
   private offset = 0;
   private query = '';
@@ -73,13 +74,27 @@ class AnalysisView extends ItemView {
       new Setting(this.contentEl).addButton(b => b.setButtonText('Check setup').onClick(() => this.onOpen()));
       return;
     }
+    if (this.feature === 'duplicates') {
+      new Setting(this.contentEl).setName('Compare').setDesc('Scan once for each comparison you want to use. Review possible edits before choosing which files to keep.').addDropdown(menu => menu
+        .addOption('exact', 'Identical pictures').addOption('versions', 'Similar versions')
+        .setValue(this.duplicateMode).onChange(mode => {
+          if (this.controller) {
+            menu.setValue(this.duplicateMode);
+            new Notice('Pause the current scan before switching comparisons.');
+            return;
+          }
+          this.duplicateMode = mode;
+          this.offset = 0;
+          void this.show();
+        }));
+    }
     const controls = new Setting(this.contentEl);
     controls.addButton(b => b.setButtonText('Scan collection').onClick(async () => {
       if (this.controller) return;
       const controller = new AbortController(); this.controller = controller;
       b.setDisabled(true); this.status.setText('Opening the local collection…');
       try {
-        const r = await this.plugin.bridge.run<{processed:number; reused:number; errors:number}>('advanced-scan', { feature: this.feature }, p => this.status.setText('Scanned ' + p.processed + ' of ' + p.total), controller.signal);
+        const r = await this.plugin.bridge.run<{processed:number; reused:number; errors:number}>('advanced-scan', { feature: this.feature, mode: this.duplicateMode }, p => this.status.setText('Scanned ' + p.processed + ' of ' + p.total), controller.signal);
         this.offset = 0; await this.show();
         this.status.setText('Scanned ' + r.processed + ' · reused ' + r.reused + ' · skipped ' + r.errors);
       } catch (e) { this.status.setText(controller.signal.aborted ? 'Paused. Scan again to resume.' : String(e)); }
@@ -110,7 +125,7 @@ class AnalysisView extends ItemView {
     if (this.feature === 'semantic' && !this.query) { this.status.setText('Scan the collection, then enter a description.'); return; }
     this.status.setText('Loading results…');
     try {
-      const rows = await this.plugin.bridge.run<(Hit | Hit[])[]>('advanced-results', { feature:this.feature, query:this.query, offset:this.offset, fuzz:this.fuzz });
+      const rows = await this.plugin.bridge.run<(Hit | Hit[])[]>('advanced-results', { feature:this.feature, mode:this.duplicateMode, query:this.query, offset:this.offset, fuzz:this.fuzz });
       if (rev !== this.revision || collection !== this.plugin.connectionKey()) return;
       this.status.setText(rows.length ? '' : 'No results on this page. Scan the collection to index photos.');
       for (const row of rows) {
@@ -139,13 +154,17 @@ class AnalysisView extends ItemView {
     } catch (e) { if (rev === this.revision) this.status.setText(String(e)); }
   }
   private group(items: Hit[], collection: string) {
-    const card = this.results.createDiv('pw-analysis-card'); card.createEl('strong',{text:items.length+' identical pictures'});
+    const similar = Boolean(items[0].reason);
+    const card = this.results.createDiv('pw-analysis-card');
+    card.createEl('strong', {text: similar ? 'Possible versions of one photo' : items.length+' identical pictures'});
+    if (similar) card.createEl('small', {text: items[0].reason});
     const keep = new Set(items.map(x => x.id));
     const remove = card.createEl('button',{text:'Trash unchecked copies…'}); remove.disabled = true;
     for (const hit of items) {
+      if (hit.preview) card.createEl('img', {attr: {src: 'data:image/jpeg;base64,' + hit.preview, alt: basename(hit.path)}});
       const label = card.createEl('label'), check = label.createEl('input',{type:'checkbox'}); check.checked = true;
       label.appendText(' Keep '+hit.path);
-      card.createEl('small',{text:[hit.rating ? hit.rating+' stars' : 'Unrated', ...hit.tags].join(' · ')});
+      card.createEl('small',{text:[...(hit.width ? [hit.width+' × '+hit.height] : []), hit.rating ? hit.rating+' stars' : 'Unrated', ...hit.tags].join(' · ')});
       card.createEl('button',{text:'Preview'}).onclick = () => this.openPhoto(hit,collection);
       check.onchange = () => { if (check.checked) keep.add(hit.id); else keep.delete(hit.id); remove.disabled = !keep.size || keep.size === items.length; };
     }
@@ -154,7 +173,11 @@ class AnalysisView extends ItemView {
       const keeper = items.find(h => keep.has(h.id))!;
       this.plugin.deletePhotos(items.filter(h => !keep.has(h.id)).map(h => h.id), async id => {
         if (collection !== this.plugin.connectionKey()) throw new Error('Collection changed.');
-        await this.plugin.bridge.run('advanced-verify',{feature:'duplicates', hash:keeper.hash, items:[keeper,items.find(h => h.id===id)]});
+        const discarded = items.find(h => h.id === id)!;
+        await this.plugin.bridge.run('advanced-verify', {
+          feature: 'duplicates', mode: similar ? 'versions' : 'exact', hash: keeper.hash,
+          items: [keeper, discarded].map(({id, path, stamp}) => ({id, path, stamp}))
+        });
       });
     };
   }

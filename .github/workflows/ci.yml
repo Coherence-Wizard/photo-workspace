@@ -27,6 +27,8 @@ jobs:
         run: choco install exiftool -y --no-progress
       - run: npm ci
       - run: npm run build
+      - name: Install optional visual comparison dependencies for tests
+        run: python -m pip install "Pillow>=11,<14" "opencv-python-headless>=4.10,<5"
       - run: npm test
       - run: npm run package
       - uses: actions/upload-artifact@v4

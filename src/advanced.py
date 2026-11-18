@@ -3,7 +3,7 @@ import io
 import struct
 import urllib.request
 
-ADV_PACKAGES = {'duplicates': ['Pillow>=11,<14'], 'people': ['Pillow>=11,<14', 'opencv-python-headless>=4.10,<5'],
+ADV_PACKAGES = {'duplicates': ['Pillow>=11,<14', 'opencv-python-headless>=4.10,<5'], 'people': ['Pillow>=11,<14', 'opencv-python-headless>=4.10,<5'],
                 'semantic': ['Pillow>=11,<14', 'onnxruntime>=1.20,<2', 'tokenizers>=0.21,<1']}
 ADV_MODELS = {
     'people': [
@@ -84,6 +84,136 @@ def pixel_digest(img):
     return h.hexdigest()
 
 
+def visual_signature(image):
+    """Small luminance sample for whole-frame edits, local features for overlapping crops."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+    width, height = image.size
+    image.thumbnail((800, 800), Image.Resampling.LANCZOS)
+    gray = np.asarray(image.convert('L'))
+    thumb = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA)
+    detector = cv2.ORB_create(nfeatures=400, edgeThreshold=12, fastThreshold=10)
+    points, descriptors = detector.detectAndCompute(gray, None) if min(gray.shape) >= 32 else ([], None)
+    keys = set()
+    coarse = cv2.resize(thumb, (9, 8), interpolation=cv2.INTER_AREA)
+    for band, word in enumerate(np.packbits(coarse[:, 1:] > coarse[:, :-1]).reshape(4, 2)):
+        keys.add((band << 20) + int.from_bytes(word.tobytes(), 'big'))
+    if points:
+        order = sorted(range(len(points)), key=lambda i: -points[i].response)
+        descriptors = descriptors[order]
+        xy = np.asarray([points[i].pt for i in order], dtype='<f4') / np.array(gray.shape[::-1], dtype='<f4')
+        # Two independent prefixes nominate candidates; geometry verifies the match.
+        for row in descriptors[:120]:
+            for band, pos in enumerate((0, 16), 4):
+                keys.add((band << 20) + (int.from_bytes(row[pos:pos+3].tobytes(), 'big') >> 4))
+        detail = xy.astype('<f4').tobytes() + descriptors.tobytes()
+    else:
+        detail = b''
+    return struct.pack('>II', width, height) + thumb.tobytes() + detail, keys
+
+
+def visual_match(first, second):
+    import cv2
+    import numpy as np
+    def unpack(blob):
+        width, height = struct.unpack_from('>II', blob)
+        thumb = np.frombuffer(blob, 'uint8', 1024, 8).astype('float32')
+        count = (len(blob) - 1032) // 40
+        points = np.frombuffer(blob, '<f4', count * 2, 1032).reshape(-1, 2)
+        desc = np.frombuffer(blob, 'uint8', offset=1032 + count * 8).reshape(-1, 32)
+        return width / height, thumb, points, desc
+    ar, a, ap, ad = unpack(first)
+    br, b, bp, bd = unpack(second)
+    if 0.96 < ar / br < 1.04 and min(a.std(), b.std()) > 5:
+        a -= a.mean()
+        b -= b.mean()
+        if (a @ b) / (np.linalg.norm(a) * np.linalg.norm(b)) >= .985:
+            return 'Similar overall image'
+    if min(len(ad), len(bd)) < 10:
+        return None
+    matches = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(ad, bd, k=2)
+    good = sorted((m for m, n in matches if m.distance < .76 * n.distance), key=lambda m: m.distance)
+    # A repeating texture can otherwise send several points to the same destination.
+    unique = {m.trainIdx: m for m in reversed(good)}
+    if len(unique) < 10:
+        return None
+    source = np.float32([ap[m.queryIdx] for m in unique.values()])
+    target = np.float32([bp[m.trainIdx] for m in unique.values()])
+    matrix, mask = cv2.estimateAffine2D(source, target, ransacReprojThreshold=.015)
+    if matrix is None:
+        return None
+    selected = mask.ravel().astype(bool)
+    if selected.sum() < max(10, len(unique) * .55):
+        return None
+    coverage = [cv2.contourArea(cv2.convexHull(p[selected])) for p in (source, target)]
+    if min(coverage) >= .025 and max(coverage) >= .12:
+        return 'Matching details across part of the image'
+    return None
+
+
+def index_visual(db, iid, value, keys):
+    # Indexed postings avoid testing every possible pair in the library.
+    slots = ','.join('?' for _ in keys)
+    candidates = db.execute(f"""
+        SELECT id FROM visual_keys WHERE bucket IN ({slots}) AND id<>?
+        GROUP BY id ORDER BY COUNT(*) DESC,id LIMIT 100""", (*keys, iid)).fetchall()
+    db.execute('DELETE FROM visual_pairs WHERE a=? OR b=?', (iid, iid))
+    for other, in candidates:
+        row = db.execute("SELECT value FROM items WHERE feature='versions' AND id=?", (other,)).fetchone()
+        reason = visual_match(value, row[0]) if row else None
+        if reason:
+            db.execute('INSERT INTO visual_pairs VALUES(?,?,?)', (*sorted((iid, other)), reason))
+    db.execute('DELETE FROM visual_keys WHERE id=?', (iid,))
+    db.executemany('INSERT INTO visual_keys VALUES(?,?)', ((bucket, iid) for bucket in keys))
+
+
+def comparison_preview(path):
+    try:
+        image = oriented_image(path)
+        image.thumbnail((180, 140))
+        out = io.BytesIO()
+        image.convert('RGB').save(out, format='JPEG', quality=75)
+        return base64.b64encode(out.getvalue()).decode()
+    except (ValueError, OSError):
+        return ''
+
+
+def version_results(db, cat, offset):
+    results = []
+    previews = {}
+    for a, b, reason in db.execute('SELECT a,b,reason FROM visual_pairs ORDER BY a,b'):
+        pair = []
+        for iid in (a, b):
+            if cat.locations.get(str(iid), '') is None:
+                break
+            row = db.execute("SELECT path,stamp,substr(value,1,8) FROM items WHERE feature='versions' AND id=?", (iid,)).fetchone()
+            if not row:
+                break
+            try:
+                photo = cat.photo(iid)
+            except ValueError:
+                break
+            if photo['path'] != row[0]:
+                break
+            width, height = struct.unpack('>II', row[2])
+            pair.append(dict(id=iid,path=row[0],stamp=row[1],width=width,height=height,
+                             tags=photo['tags'],rating=photo['rating'],reason=reason))
+        if len(pair) == 2:
+            if offset:
+                offset -= 1
+            else:
+                for item in pair:
+                    path = item['path']
+                    if path not in previews:
+                        previews[path] = comparison_preview(path)
+                    item['preview'] = previews[path]
+                results.append(pair)
+                if len(results) == 10:
+                    break
+    return results
+
+
 def unit_vector(value):
     import numpy as np
     v = np.asarray(value, dtype='float32').reshape(-1)
@@ -139,6 +269,12 @@ def adv_stamp(path):
 
 
 def scan_advanced(db, cat, feature, root):
+    if feature == 'versions':
+        try:
+            import cv2
+            cv2.setNumThreads(1)
+        except ImportError as exc:
+            raise ValueError('Open Coherence Photo settings → Advanced and choose Repair beside Duplicate wizard to install support for edited versions.') from exc
     rows = cat.conn.execute('SELECT i.id,i.name,a.relativePath,a.albumRoot AS rootId FROM Images i JOIN Albums a ON i.album=a.id WHERE i.status=1 AND i.category=1')
     total = cat.conn.execute('SELECT COUNT(*) FROM Images WHERE status=1 AND category=1').fetchone()[0]
     faces = face_encoder(root) if feature == 'people' else None
@@ -159,9 +295,13 @@ def scan_advanced(db, cat, feature, root):
             else:
                 img = oriented_image(path, exact=feature == 'duplicates')
                 value = pixel_digest(img) if feature == 'duplicates' else clip_image(model,img) if model else None
+                if feature == 'versions':
+                    value, keys = visual_signature(img)
                 found = list(faces(img)) if faces else []
                 if adv_stamp(path) != stamp: raise ValueError('Changed during scan')
                 db.execute('INSERT OR REPLACE INTO items VALUES (?,?,?,?,?,?)',(feature,iid,path,stamp,value,generation))
+                if feature == 'versions':
+                    index_visual(db, iid, value, keys)
                 if faces:
                     db.execute('DELETE FROM faces WHERE id=?',(iid,))
                     db.executemany('INSERT INTO faces VALUES (?,?,?,?)',[(iid,*f) for f in found])
@@ -172,6 +312,9 @@ def scan_advanced(db, cat, feature, root):
             db.commit()
             print('PW_PROGRESS '+json.dumps(dict(processed=count,total=total,errors=errors)),file=sys.stderr,flush=True)
     db.execute('DELETE FROM items WHERE feature=? AND generation<>?',(feature,generation))
+    if feature == 'versions':
+        db.execute("DELETE FROM visual_keys WHERE id NOT IN (SELECT id FROM items WHERE feature='versions')")
+        db.execute("DELETE FROM visual_pairs WHERE a NOT IN (SELECT id FROM items WHERE feature='versions') OR b NOT IN (SELECT id FROM items WHERE feature='versions')")
     db.execute("DELETE FROM faces WHERE id NOT IN (SELECT id FROM items WHERE feature='people')")
     return dict(processed=count,reused=reused,errors=errors)
 
@@ -191,13 +334,26 @@ def advanced_request(req):
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS items(feature TEXT,id INTEGER,path TEXT,stamp TEXT,value,generation TEXT,PRIMARY KEY(feature,id));
                 CREATE INDEX IF NOT EXISTS dup_hash ON items(value) WHERE feature='duplicates';
+                CREATE TABLE IF NOT EXISTS visual_keys(bucket INTEGER,id INTEGER,PRIMARY KEY(bucket,id)) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS visual_key_photo ON visual_keys(id);
+                CREATE TABLE IF NOT EXISTS visual_pairs(a INTEGER,b INTEGER,reason TEXT,PRIMARY KEY(a,b)) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS visual_pair_other ON visual_pairs(b);
                 CREATE TABLE IF NOT EXISTS faces(id INTEGER,key TEXT,vector BLOB,preview BLOB);
                 CREATE INDEX IF NOT EXISTS faces_photo ON faces(id);
                 CREATE TABLE IF NOT EXISTS labels(id INTEGER,key TEXT,name TEXT, PRIMARY KEY(id,key));
             ''')
             action = req['action']
-            if action == 'advanced-scan': return scan_advanced(db,cat,feature,root)
+            versions = feature == 'duplicates' and req.get('mode') == 'versions'
+            if action == 'advanced-scan': return scan_advanced(db,cat,'versions' if versions else feature,root)
             offset = max(0,int(req.get('offset',0)))
+            if versions:
+                if action == 'advanced-verify':
+                    for item in req['items']:
+                        path = cat.path(cat.photo(item['id']), require=True)
+                        if path != item['path'] or adv_stamp(path) != item['stamp']:
+                            raise ValueError('A reviewed photo changed. Scan and compare the pair again.')
+                    return True
+                return version_results(db, cat, offset)
             if feature == 'duplicates':
                 if action == 'advanced-verify':
                     for item in req['items']:
