@@ -187,7 +187,7 @@ class AdvancedTests(unittest.TestCase):
                 for i, path in paths.items():
                     db.execute('INSERT INTO items VALUES(?,?,?,?,?,?)',('people',i,str(path),bridge.adv_stamp(path),None,'test'))
                     for key in (['a','b'] if i==3 else ['a']):
-                        vector = [0,1] if i==2 else [1,0]
+                        vector = [0,1] if i==2 else [.8,.6] if i==4 else [1,0]
                         db.execute('INSERT INTO faces VALUES(?,?,?,?)',(i,key,np.array(vector,'float32').tobytes(),b'face'))
                 db.executemany('INSERT INTO labels VALUES(?,?,?)',[(1,'a','Alex'),(2,'a','Blair')])
                 db.execute("INSERT INTO skipped_faces VALUES(6,'a')")
@@ -210,3 +210,22 @@ class AdvancedTests(unittest.TestCase):
             self.assertEqual(paths[5].read_bytes(),changed)
             self.assertEqual([f['id'] for f in run('advanced-face-matches',name='Alex')['faces']],[4,5])
             self.assertEqual(run('advanced-apply-faces',name='Alex',faces=faces[:2],catalog=page['catalog'])['errors'],[])
+
+            # Rejection applies to one person, survives separate requests, and permits a second-best name.
+            face = faces[2]
+            decision = dict(catalog=page['catalog'],id=face['id'],key=face['key'],path=face['path'])
+            def exclude(name, excluded):
+                return run('advanced-face-exclusion',name=name,excluded=excluded,**decision)
+            req['settings']['writesEnabled'] = False
+            self.assertTrue(exclude('Alex',True))
+            self.assertTrue(exclude('Alex',True))
+            self.assertNotIn(4,[f['id'] for f in run('advanced-face-matches',name='Alex')['faces']])
+            self.assertEqual([f['id'] for f in run('advanced-face-matches',name='Blair')['faces']],[4])
+            def guess():
+                return next(f['guess'] for f in run('advanced-results') if f['id']==4)
+            self.assertEqual(guess(),'Blair')
+            exclude('Blair',True)
+            self.assertEqual(guess(),'')
+            exclude('Alex',False)
+            self.assertEqual(guess(),'Alex')
+            self.assertEqual(paths[4].read_bytes(),original)

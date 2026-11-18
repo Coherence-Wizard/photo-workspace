@@ -356,6 +356,10 @@ def confirm_faces(db, cat, iid, keys, name, batch, reviewed=None):
         raise ValueError('Face was removed, skipped or assigned another name. Reopen the review.')
     if all(available[key] == name for key in keys):
         return
+    if reviewed is not None:
+        rejected = {key for key, in db.execute('SELECT key FROM face_exclusions WHERE id=? AND name=?',(iid,name))}
+        if keys & rejected:
+            raise ValueError('A selected face was excluded for this person. Reopen the review.')
     if reviewed is not None and reviewed != indexed:
         raise ValueError('Photo changed. Reopen the review.')
     cat.write(iid, {'addTags':['People/' + name]}, batch)
@@ -415,6 +419,7 @@ def advanced_request(req):
                 CREATE INDEX IF NOT EXISTS visual_pair_other ON visual_pairs(b);
                 CREATE TABLE IF NOT EXISTS faces(id INTEGER,key TEXT,vector BLOB,preview BLOB);
                 CREATE INDEX IF NOT EXISTS faces_photo ON faces(id);
+                CREATE TABLE IF NOT EXISTS face_exclusions(id INTEGER,key TEXT,name TEXT,PRIMARY KEY(id,key,name));
                 CREATE TABLE IF NOT EXISTS skipped_faces(id INTEGER,key TEXT,PRIMARY KEY(id,key));
                 CREATE TABLE IF NOT EXISTS labels(id INTEGER,key TEXT,name TEXT, PRIMARY KEY(id,key));
             ''')
@@ -458,6 +463,19 @@ def advanced_request(req):
                 return [dict(id=i,path=p,score=s) for s,i,p in heapq.nlargest(40,scores)]
             if action == 'advanced-person-names':
                 return [name for name, in db.execute('SELECT DISTINCT name FROM labels JOIN faces USING(id,key) ORDER BY name COLLATE NOCASE')]
+            if action == 'advanced-face-exclusion':
+                if req['catalog'] != cat.key:
+                    raise ValueError('Collection changed. Reopen the review.')
+                db.execute('BEGIN IMMEDIATE')
+                iid, key, name = req['id'], req['key'], req['name']
+                face = db.execute("SELECT path FROM faces JOIN items USING(id) WHERE feature='people' AND id=? AND key=?", (iid,key)).fetchone()
+                if not face or face[0] != req['path']:
+                    raise ValueError('Face changed. Reopen the review.')
+                if req['excluded']:
+                    db.execute('INSERT OR IGNORE INTO face_exclusions VALUES (?,?,?)',(iid,key,name))
+                else:
+                    db.execute('DELETE FROM face_exclusions WHERE id=? AND key=? AND name=?',(iid,key,name))
+                return True
             if action == 'advanced-apply-faces':
                 return apply_face_batch(db,cat,req)
             if action == 'advanced-name':
@@ -474,7 +492,9 @@ def advanced_request(req):
             batch_review = action == 'advanced-face-matches'
             output = []
             after = req.get('after') or [0, '']
-            sql = """SELECT faces.id,key,vector,preview,path,stamp FROM faces JOIN items USING(id)
+            sql = """SELECT faces.id,key,vector,preview,path,stamp,
+                (SELECT json_group_array(e.name) FROM face_exclusions e WHERE e.id=faces.id AND e.key=faces.key)
+                FROM faces JOIN items USING(id)
                 LEFT JOIN labels USING(id,key) WHERE feature='people' AND name IS NULL
                 AND NOT EXISTS (SELECT 1 FROM skipped_faces s WHERE s.id=faces.id AND s.key=faces.key)
                 AND (faces.id,faces.key)>(?,?) ORDER BY faces.id,faces.key"""
@@ -482,10 +502,13 @@ def advanced_request(req):
             if not batch_review:
                 sql += ' LIMIT 24 OFFSET ?'
                 params.append(offset)
-            for iid,key,v,preview,path,stamp in db.execute(sql,params):
+            for iid,key,v,preview,path,stamp,excluded in db.execute(sql,params):
                 guess = ''
                 if matrix is not None:
                     scores = matrix @ np.frombuffer(v,'float32')
+                    if excluded != '[]':
+                        names = set(json.loads(excluded))
+                        scores[[i for i, example in enumerate(examples) if example[0] in names]] = -np.inf
                     best = int(np.argmax(scores))
                     if scores[best] >= .65 - .003 * float(req.get('fuzz',50)): guess = examples[best][0]
                 if batch_review and (guess != req['name'] or cat.locations.get(str(iid), '') is None):

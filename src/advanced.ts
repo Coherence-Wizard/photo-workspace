@@ -210,6 +210,12 @@ class AnalysisView extends ItemView {
         } catch (error) { this.plugin.fail(error); }
       }));
       this.register(this.plugin.subscribe('faces-confirmed', () => { void this.show(true); }));
+      let refreshTimer: ReturnType<typeof setTimeout>;
+      this.register(this.plugin.subscribe('face-exclusions-changed', () => {
+        clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(() => { void this.show(true); }, 400);
+      }));
+      this.register(() => clearTimeout(refreshTimer));
     }
     if (this.feature === 'semantic') new Setting(this.contentEl).addText(t => {
       t.setPlaceholder('Search photos, e.g. rusty door').onChange(v => this.query = v.trim());

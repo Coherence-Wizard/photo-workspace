@@ -43,7 +43,7 @@ export class FaceReview extends ItemView {
       for (const name of names) menu.addOption(name, name);
       menu.setValue(person).onChange(value => { person = value; void load(); });
     });
-    const load = async (after?: [number,string]) => {
+    const load = async (after?: [number,string], summary = '') => {
       const token = ++this.revision;
       body.setText('Finding matches…');
       try {
@@ -51,20 +51,30 @@ export class FaceReview extends ItemView {
         if (token !== this.revision) return;
         if (collection !== this.plugin.connectionKey()) throw new Error('Collection changed. Reopen the review.');
         body.empty();
-        if (!result.faces.length) { body.setText('No more matches for ' + person + ' at this fuzziness.'); return; }
+        if (summary) body.createEl('p', {text:summary,attr:{role:'status'}});
+        this.contentEl.scrollTop = 0;
+        if (!result.faces.length) { body.createDiv({text:'No more matches for ' + person + ' at this fuzziness.'}); return; }
         const name = person;
         const selected = new Set(result.faces);
         const last = result.faces[result.faces.length - 1];
         const actions = body.createDiv('pw-face-actions');
-        const apply = actions.createEl('button', {cls:'mod-cta'});
+        const topApply = actions.createEl('button', {cls:'mod-cta'});
         const next = result.more ? actions.createEl('button', {text:'Next matches'}) : null;
         if (next) next.onclick = () => load([last.id,last.key]);
         const status = body.createDiv({attr:{role:'status'}});
         const grid = body.createDiv('pw-face-grid');
+        const bottomApply = body.createDiv('pw-face-actions').createEl('button', {cls:'mod-cta'});
         const cards = new Map<Face, HTMLElement>();
+        let pending = 0;
         const sync = () => {
-          apply.setText('Tag ' + selected.size + (selected.size === 1 ? ' face' : ' faces') + ' as ' + name);
-          apply.disabled = this.applying || !selected.size;
+          const locked = this.applying || pending > 0;
+          const text = selected.size ? 'Tag ' + selected.size + (selected.size === 1 ? ' face' : ' faces') + ' as ' + name : 'Continue without tagging';
+          for (const button of [topApply, bottomApply]) {
+            button.setText(text);
+            button.disabled = locked;
+          }
+          if (next) next.disabled = locked;
+          chooser.controlEl.querySelector('select')!.disabled = locked;
         };
         for (const face of result.faces) {
           const card = grid.createEl('label',{attr:{title:face.path}});
@@ -73,17 +83,32 @@ export class FaceReview extends ItemView {
           const check = card.createEl('input',{type:'checkbox'});
           check.checked = true;
           card.createSpan({text:basename(face.path)});
-          check.onchange = () => { if (check.checked) selected.add(face); else selected.delete(face); sync(); };
+          check.onchange = async () => {
+            const excluded = !check.checked;
+            if (excluded) selected.delete(face); else selected.add(face);
+            pending++; check.disabled = true; sync();
+            try {
+              if (collection !== this.plugin.connectionKey()) throw new Error('Collection changed. Reopen the review.');
+              await this.plugin.bridge.run('advanced-face-exclusion', {
+                feature:'people',catalog:result.catalog,name,id:face.id,key:face.key,path:face.path,excluded
+              });
+              this.plugin.emit('face-exclusions-changed');
+            } catch (error) {
+              check.checked = excluded;
+              if (excluded) selected.add(face); else selected.delete(face);
+              status.setText(String(error));
+            } finally { pending--; check.disabled = false; sync(); }
+          };
         }
         sync();
-        apply.onclick = async () => {
-          if (this.applying || !selected.size) return;
+        const submit = async () => {
+          if (this.applying || pending) return;
           if (collection !== this.plugin.connectionKey()) { status.setText('Collection changed. Reopen the review.'); return; }
+          if (!selected.size) { await load(); return; }
           if (this.plugin.busy || this.plugin.scanning) { new Notice('Wait for the current photo operation to finish, then try again.'); return; }
           this.applying = this.plugin.busy = true;
           sync();
-          chooser.controlEl.querySelector('select')!.disabled = true;
-          if (next) next.disabled = true;
+          let completed = '';
           const checks = grid.querySelectorAll('input');
           for (const check of checks) check.disabled = true;
           try {
@@ -96,7 +121,9 @@ export class FaceReview extends ItemView {
             for (const face of selected) {
               if (reply.saved.includes(face.id)) { selected.delete(face); cards.get(face)?.remove(); count++; }
             }
-            status.setText('Tagged ' + count + (count === 1 ? ' face in ' : ' faces in ') + reply.saved.length + (reply.saved.length === 1 ? ' photo.' : ' photos.'));
+            const message = 'Tagged ' + count + (count === 1 ? ' face in ' : ' faces in ') + reply.saved.length + (reply.saved.length === 1 ? ' photo.' : ' photos.');
+            status.setText(message);
+            if (!reply.errors.length) completed = message;
             for (const error of reply.errors) status.createDiv({text:basename(result.faces.find(f => f.id === error.id)!.path) + ' — ' + error.message});
             if (reply.saved.length && collection === this.plugin.connectionKey()) {
               this.plugin.catalog = await this.plugin.bridge.run('catalog');
@@ -105,12 +132,14 @@ export class FaceReview extends ItemView {
           } catch (error) { status.setText(String(error)); }
           finally {
             this.applying = this.plugin.busy = false;
-            chooser.controlEl.querySelector('select')!.disabled = false;
-            if (next) next.disabled = false;
             for (const check of checks) check.disabled = false;
             sync();
           }
+          if (completed && token === this.revision && collection === this.plugin.connectionKey()) {
+            await load(undefined, completed);
+          }
         };
+        topApply.onclick = bottomApply.onclick = submit;
       } catch (error) { if (token === this.revision) body.setText(String(error)); }
     };
     await load();
