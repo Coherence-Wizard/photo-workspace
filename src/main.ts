@@ -209,11 +209,19 @@ export default class PhotoWorkspace extends Plugin {
       void this.fileBatch([photo.id], (id, connection) => this.bridge.run('file-operation', { settings: connection, id, operation: 'move', destination: join(dirname(photo.path!), name.trim()) }));
     }).open();
   }
-  deletePhotos(ids: number[], verify?: (id: number) => Promise<void>): void {
+  deletePhotos(ids: number[], review?: { path: string; verify: () => Promise<void>; removed: () => void }): void {
     const catalog = this.catalog?.key;
-    new ConfirmAction(this, 'Delete photos', `Move ${ids.length} photos and their associated sidecars to the system Trash/Recycle Bin? Restore them there if needed. Metadata Undo does not restore deleted files.`, 'Move to Trash', () => {
+    const subject = review ? '“' + review.path + '” and its associated sidecars' : ids.length + ' photos and their associated sidecars';
+    new ConfirmAction(this, 'Delete photos', `Move ${subject} to the system Trash/Recycle Bin? Restore them there if needed.`, 'Move to Trash', () => {
       if (catalog !== this.catalog?.key) { new Notice('Collection changed. Reopen Delete.'); return; }
-      void this.fileBatch(ids, async (id, connection) => { await verify?.(id); const paths = await this.bridge.run<string[]>('file-paths', { settings: connection, id }); await trashPhotoFiles(paths); await this.bridge.run('file-deleted', { settings: connection, id }); });
+      void this.fileBatch(ids, async (id, connection) => {
+        const paths = await this.bridge.run<string[]>('file-paths', { settings: connection, id });
+        if (review && paths[0] !== review.path) throw new Error('Photo moved. Reopen the comparison.');
+        await review?.verify();
+        await trashPhotoFiles(paths);
+        await this.bridge.run('file-deleted', { settings: connection, id });
+        review?.removed();
+      });
     }).open();
   }
   private async fileBatch(ids: number[], action: (id: number, connection: Settings) => Promise<unknown>): Promise<void> {

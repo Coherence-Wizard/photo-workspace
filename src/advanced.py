@@ -168,10 +168,10 @@ def index_visual(db, iid, value, keys):
     db.executemany('INSERT INTO visual_keys VALUES(?,?)', ((bucket, iid) for bucket in keys))
 
 
-def comparison_preview(path):
+def comparison_preview(path, size=(180, 140)):
     try:
         image = oriented_image(path)
-        image.thumbnail((180, 140))
+        image.thumbnail(size)
         out = io.BytesIO()
         image.convert('RGB').save(out, format='JPEG', quality=75)
         return base64.b64encode(out.getvalue()).decode()
@@ -329,6 +329,11 @@ def advanced_request(req):
     cat = Catalog(folder_request(req))
     cat.data.mkdir(parents=True,exist_ok=True)
     try:
+        if feature == 'duplicates' and req['action'] == 'advanced-review-preview':
+            path = cat.path(cat.photo(req['id']), require=True)
+            if path != req['path']:
+                raise ValueError('Photo moved. Reopen the comparison.')
+            return comparison_preview(path, (1400, 1400))
         with closing(sqlite3.connect(cat.data / 'analysis-v1.sqlite', timeout=30)) as db, db:
             db.execute('PRAGMA journal_mode=WAL')
             db.executescript('''
@@ -361,7 +366,8 @@ def advanced_request(req):
                         path = cat.path(photo, require=True)
                         if path != item['path'] or pixel_digest(oriented_image(path, exact=True)) != req['hash']: raise ValueError('Group changed. Rescan before removing copies.')
                     return True
-                groups = db.execute("SELECT value FROM items WHERE feature='duplicates' GROUP BY value HAVING COUNT(*)>1 ORDER BY value LIMIT 10 OFFSET ?",(offset,))
+                db.create_function('photo_present', 1, lambda iid: cat.locations.get(str(iid), '') is not None)
+                groups = db.execute("SELECT value FROM items WHERE feature='duplicates' AND photo_present(id) GROUP BY value HAVING COUNT(*)>1 ORDER BY value LIMIT 10 OFFSET ?",(offset,))
                 output = []
                 for h, in groups:
                     group = []
@@ -370,7 +376,7 @@ def advanced_request(req):
                         try: photo = cat.photo(iid)
                         except ValueError: continue
                         if photo['path'] == path:
-                            group.append(dict(id=iid,path=path,hash=h,tags=photo['tags'],rating=photo['rating']))
+                            group.append(dict(id=iid,path=path,hash=h,width=photo['width'],height=photo['height'],tags=photo['tags'],rating=photo['rating']))
                     if len(group) > 1: output.append(group)
                 return output
             import numpy as np

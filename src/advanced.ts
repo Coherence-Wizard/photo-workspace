@@ -41,16 +41,114 @@ export function advancedSettings(el: HTMLElement, plugin: PhotoWorkspace): void 
 }
 
 export function registerAdvanced(plugin: PhotoWorkspace): void {
+  plugin.registerView(reviewType, leaf => new DuplicateReview(leaf, plugin));
   for (const feature of features) {
     plugin.registerView(viewId(feature), leaf => new AnalysisView(leaf, plugin, feature));
     plugin.addCommand({ id: 'advanced-' + feature, name: titles[feature], callback: async () => {
-      const leaf = await plugin.ensureView(viewId(feature), 'right');
+      const workspace = plugin.app.workspace;
+      const type = viewId(feature);
+      if (feature === 'duplicates') {
+        const existing = workspace.getLeavesOfType(type);
+        if (!existing.some(leaf => leaf.getRoot() === workspace.leftSplit)) {
+          const left = workspace.getLeftLeaf(false);
+          if (!left) throw new Error('Could not open Duplicate wizard in the left sidebar.');
+          await left.setViewState({type, active: true});
+          for (const old of existing) old.detach();
+        }
+        const left = workspace.getLeavesOfType(type).find(leaf => leaf.getRoot() === workspace.leftSplit);
+        if (left) await workspace.revealLeaf(left);
+        return;
+      }
+      const leaf = await plugin.ensureView(type, 'right');
       await plugin.app.workspace.revealLeaf(leaf);
     } });
   }
 }
 
 interface Hit { id: number; path: string; key: string; preview: string; guess: string; hash: string; tags: string[]; rating: number; stamp?: string; width?: number; height?: number; reason?: string; }
+const reviewType = 'photo-workspace-duplicate-review';
+
+function photoDetails(hit: Hit): string {
+  return [hit.width && hit.height ? hit.width + ' × ' + hit.height : '',
+    hit.rating ? hit.rating + ' stars' : 'Unrated', ...hit.tags].filter(Boolean).join(' · ');
+}
+
+function trashCopy(plugin: PhotoWorkspace, collection: string, group: Hit[], target: Hit): void {
+  if (collection !== plugin.connectionKey()) { new Notice('Collection changed. Reopen the comparison.'); return; }
+  const keeper = group.find(item => item.id !== target.id && item.path !== target.path);
+  if (!keeper) return;
+  plugin.deletePhotos([target.id], {
+    path: target.path,
+    verify: async () => {
+      if (collection !== plugin.connectionKey()) throw new Error('Collection changed. Reopen the comparison.');
+      await plugin.bridge.run('advanced-verify', {
+        feature: 'duplicates', mode: target.reason ? 'versions' : 'exact', hash: target.hash,
+        items: [keeper, target].map(({id, path, stamp}) => ({id, path, stamp}))
+      });
+    },
+    removed: () => {
+      for (const leaf of plugin.app.workspace.getLeavesOfType(reviewType)) {
+        if (leaf.view instanceof DuplicateReview) leaf.view.removeCopy(collection, target.id);
+      }
+      plugin.emit('duplicate-removed');
+    }
+  });
+}
+
+class DuplicateReview extends ItemView {
+  private items: Hit[] = [];
+  private collection = '';
+  private observer?: IntersectionObserver;
+  constructor(leaf: WorkspaceLeaf, private plugin: PhotoWorkspace) { super(leaf); }
+  getViewType() { return reviewType; }
+  getDisplayText() { return 'Compare photos'; }
+  getIcon() { return 'columns-2'; }
+  async onOpen() { this.contentEl.setText('Choose Compare side by side in the Duplicate wizard.'); }
+  async onClose() { this.observer?.disconnect(); }
+  removeCopy(collection: string, id: number) {
+    if (this.collection === collection && this.items.some(item => item.id === id)) {
+      this.display(this.items.filter(item => item.id !== id), collection);
+    }
+  }
+  display(items: Hit[], collection: string) {
+    this.observer?.disconnect();
+    this.items = items;
+    this.collection = collection;
+    this.contentEl.empty();
+    this.contentEl.createEl('h3', {text: items.length === 1 ? 'Remaining copy' :
+      items[0]?.reason ? 'Similar versions' : 'Identical pictures'});
+    const grid = this.contentEl.createDiv('pw-comparison-grid');
+    const targets = new Map<Element, Hit>();
+    this.observer = new IntersectionObserver((entries, observer) => {
+      for (const entry of entries) {
+        const hit = targets.get(entry.target);
+        if (!hit || !entry.isIntersecting) continue;
+        observer.unobserve(entry.target);
+        const frame = entry.target as HTMLElement;
+        if (collection !== this.plugin.connectionKey()) { frame.setText('Collection changed.'); continue; }
+        void this.plugin.bridge.run<string>('advanced-review-preview', {feature: 'duplicates', id: hit.id, path: hit.path})
+          .then(data => {
+            if (!frame.isConnected) return;
+            if (!data) throw new Error('Preview unavailable');
+            frame.empty();
+            frame.createEl('img', {attr: {src: 'data:image/jpeg;base64,' + data, alt: basename(hit.path)}});
+          }).catch(() => frame.setText('Preview unavailable'));
+      }
+    }, {root: this.contentEl});
+    for (const hit of items) {
+      const copy = grid.createEl('section');
+      const frame = copy.createDiv({cls: 'pw-comparison-image', text: 'Loading photo…'});
+      targets.set(frame, hit);
+      this.observer.observe(frame);
+      copy.createEl('strong', {text: basename(hit.path)});
+      copy.createEl('small', {text: hit.path});
+      copy.createEl('small', {text: photoDetails(hit)});
+      if (items.length > 1) copy.createEl('button', {text: 'Trash'}).onclick =
+        () => trashCopy(this.plugin, collection, items, hit);
+    }
+  }
+}
+
 class AnalysisView extends ItemView {
   private duplicateMode = 'exact';
   private fuzz = 50;
@@ -105,6 +203,9 @@ class AnalysisView extends ItemView {
       t.setPlaceholder('Search photos, e.g. rusty door').onChange(v => this.query = v.trim());
       t.inputEl.addEventListener('keydown', e => { if (e.key === 'Enter') void this.show(); });
     }).addButton(b => b.setButtonText('Search').onClick(() => this.show()));
+    if (this.feature === 'duplicates') {
+      this.register(this.plugin.subscribe('duplicate-removed', () => { void this.show(); }));
+    }
     this.results = this.contentEl.createDiv('pw-analysis-results');
     await this.show();
   }
@@ -158,27 +259,19 @@ class AnalysisView extends ItemView {
     const card = this.results.createDiv('pw-analysis-card');
     card.createEl('strong', {text: similar ? 'Possible versions of one photo' : items.length+' identical pictures'});
     if (similar) card.createEl('small', {text: items[0].reason});
-    const keep = new Set(items.map(x => x.id));
-    const remove = card.createEl('button',{text:'Trash unchecked copies…'}); remove.disabled = true;
+    card.createEl('button', {text: 'Compare side by side'}).onclick = async () => {
+      try {
+        if (collection !== this.plugin.connectionKey()) throw new Error('Collection changed. Reopen the comparison.');
+        const leaf = await this.plugin.ensureView(reviewType, 'center');
+        await this.app.workspace.revealLeaf(leaf);
+        if (leaf.view instanceof DuplicateReview) leaf.view.display(items, collection);
+      } catch (error) { this.plugin.fail(error); }
+    };
     for (const hit of items) {
       if (hit.preview) card.createEl('img', {attr: {src: 'data:image/jpeg;base64,' + hit.preview, alt: basename(hit.path)}});
-      const label = card.createEl('label'), check = label.createEl('input',{type:'checkbox'}); check.checked = true;
-      label.appendText(' Keep '+hit.path);
-      card.createEl('small',{text:[...(hit.width ? [hit.width+' × '+hit.height] : []), hit.rating ? hit.rating+' stars' : 'Unrated', ...hit.tags].join(' · ')});
-      card.createEl('button',{text:'Preview'}).onclick = () => this.openPhoto(hit,collection);
-      check.onchange = () => { if (check.checked) keep.add(hit.id); else keep.delete(hit.id); remove.disabled = !keep.size || keep.size === items.length; };
+      card.createEl('span', {text: hit.path});
+      card.createEl('small', {text: photoDetails(hit)});
+      card.createEl('button', {text: 'Trash'}).onclick = () => trashCopy(this.plugin, collection, items, hit);
     }
-    remove.onclick = () => {
-      if (collection !== this.plugin.connectionKey() || !keep.size) return;
-      const keeper = items.find(h => keep.has(h.id))!;
-      this.plugin.deletePhotos(items.filter(h => !keep.has(h.id)).map(h => h.id), async id => {
-        if (collection !== this.plugin.connectionKey()) throw new Error('Collection changed.');
-        const discarded = items.find(h => h.id === id)!;
-        await this.plugin.bridge.run('advanced-verify', {
-          feature: 'duplicates', mode: similar ? 'versions' : 'exact', hash: keeper.hash,
-          items: [keeper, discarded].map(({id, path, stamp}) => ({id, path, stamp}))
-        });
-      });
-    };
   }
 }

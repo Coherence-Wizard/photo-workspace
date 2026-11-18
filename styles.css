@@ -132,3 +132,10 @@
 .pw-adjustment-section > .pw-adjustment-section { margin-left: 4px; }
 .pw-analysis-card { display: grid; gap: 6px; padding: 12px 0; border-bottom: 1px solid var(--background-modifier-border); overflow-wrap: anywhere; }
 .pw-analysis-card button { justify-self: start; max-width: 100%; overflow: hidden; }
+
+.pw-comparison-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+.pw-comparison-grid section { display: grid; min-width: 0; gap: 6px; overflow-wrap: anywhere; }
+.pw-comparison-grid small { color: var(--text-muted); }
+.pw-comparison-grid button { justify-self: start; }
+.pw-comparison-image { display: grid; place-items: center; height: clamp(160px, 52vh, 680px); background: var(--background-secondary); color: var(--text-muted); }
+.pw-comparison-image img { width: 100%; height: 100%; min-height: 0; object-fit: contain; }
