@@ -219,40 +219,86 @@ class AnalysisView extends ItemView {
       await this.app.workspace.revealLeaf(leaf); await browser.openPhoto(photo);
     })().catch(e => this.plugin.fail(e));
   }
-  private async show() {
-    const rev = ++this.revision, collection = this.plugin.connectionKey();
-    this.results.empty();
+  private async show(keepPlace = false) {
+    const rev = ++this.revision, collection = this.plugin.connectionKey(), query = this.query;
+    if (!keepPlace) this.results.empty();
     if (!this.plugin.hasConnection()) { this.status.setText('Choose a photo folder in settings first.'); return; }
-    if (this.feature === 'semantic' && !this.query) { this.status.setText('Scan the collection, then enter a description.'); return; }
-    this.status.setText('Loading results…');
+    if (this.feature === 'semantic' && !query) { this.status.setText('Scan the collection, then enter a description.'); return; }
+    if (!keepPlace) this.status.setText('Loading results…');
     try {
-      const rows = await this.plugin.bridge.run<(Hit | Hit[])[]>('advanced-results', { feature:this.feature, mode:this.duplicateMode, query:this.query, offset:this.offset, fuzz:this.fuzz });
+      const rows = await this.plugin.bridge.run<(Hit | Hit[])[]>('advanced-results', { feature:this.feature, mode:this.duplicateMode, query, offset:this.offset, fuzz:this.fuzz });
       if (rev !== this.revision || collection !== this.plugin.connectionKey()) return;
-      this.status.setText(rows.length ? '' : 'No results on this page. Scan the collection to index photos.');
-      for (const row of rows) {
-        if (Array.isArray(row)) this.group(row, collection);
-        else {
-          const card = this.results.createDiv('pw-analysis-card');
-          if (row.preview) card.createEl('img',{attr:{src:'data:image/jpeg;base64,'+row.preview, width:'80', alt:'Detected face'}});
-          const open = card.createEl('button',{ text:basename(row.path),attr:{title:row.path} }); open.onclick = () => this.openPhoto(row,collection);
-          if (this.feature === 'people') {
-            const input = card.createEl('input',{placeholder:'Person name'}); input.value = row.guess;
-            const confirm = card.createEl('button',{text:'Confirm name'});
-            confirm.onclick = async () => {
-              if (collection !== this.plugin.connectionKey() || this.plugin.busy || this.plugin.scanning) return;
-              this.plugin.busy = true; confirm.disabled = true;
-              try { await this.plugin.bridge.run('advanced-name',{feature:this.feature,id:row.id,key:row.key,name:input.value}); await this.show(); this.plugin.catalog = await this.plugin.bridge.run('catalog'); this.plugin.emit('tags'); }
-              catch (e) { this.status.setText(String(e)); } finally { this.plugin.busy = false; confirm.disabled = false; }
-            };
-          }
+      if (this.feature === 'semantic') {
+        const leaf = await this.plugin.ensureView('photo-workspace-browser', 'center');
+        await this.app.workspace.revealLeaf(leaf);
+        if (rev !== this.revision || collection !== this.plugin.connectionKey()) return;
+        if (this.plugin.busy || !this.plugin.catalog) throw new Error('Wait for the photo catalog to be ready, then search again.');
+        const browser = leaf.view as import('./views').BrowserView;
+        const hits = (rows as Hit[]).map(({id, path}) => ({id, path}));
+        browser.filters = {semantic: {query, hits, catalog: this.plugin.catalog.key}};
+        this.plugin.emit('filters');
+        await browser.reload();
+        if (rev === this.revision) this.status.setText(browser.photos.length + ' results in the photo grid.');
+        return;
+      }
+      if (!rows.length && this.feature === 'people' && this.offset && keepPlace) {
+        this.offset = Math.max(0, this.offset - 24);
+        await this.show(true);
+        return;
+      }
+      // Keep the old page mounted during the request, including any names being typed.
+      const scroll = this.contentEl.scrollTop;
+      const focus = this.contentEl.ownerDocument.activeElement?.closest('.pw-analysis-card');
+      const focusIndex = keepPlace && focus ? Array.from(this.results.children).indexOf(focus) : -1;
+      const drafts = new Map<string, string>();
+      if (keepPlace) {
+        for (const input of this.results.querySelectorAll<HTMLInputElement>('input[data-face]')) {
+          if (input.value !== input.defaultValue) drafts.set(input.dataset.face!, input.value);
         }
       }
+      this.results.empty();
+      this.status.setText(rows.length ? '' : this.feature === 'people' ? 'No faces awaiting review on this page.' : 'No results on this page. Scan the collection to index photos.');
+      for (const row of rows) {
+        if (Array.isArray(row)) this.group(row, collection);
+        else this.faceCard(row, collection, drafts);
+      }
       const size = this.feature === 'duplicates' ? 10 : 24;
-      if (this.feature !== 'semantic') {
-        if (this.offset) this.results.createEl('button',{text:'Previous'}).onclick = () => { this.offset = Math.max(0,this.offset-size); void this.show(); };
-        if (rows.length === size) this.results.createEl('button',{text:'Next'}).onclick = () => { this.offset += size; void this.show(); };
+      if (this.offset) this.results.createEl('button',{text:'Previous'}).onclick = () => { this.offset = Math.max(0,this.offset-size); void this.show(); };
+      if (rows.length === size) this.results.createEl('button',{text:'Next'}).onclick = () => { this.offset += size; void this.show(); };
+      if (keepPlace) {
+        const inputs = this.results.querySelectorAll<HTMLInputElement>('input[data-face]');
+        if (focusIndex >= 0) inputs[Math.min(focusIndex, inputs.length - 1)]?.focus({preventScroll: true});
+        this.contentEl.scrollTop = scroll;
       }
     } catch (e) { if (rev === this.revision) this.status.setText(String(e)); }
+  }
+  private faceCard(row: Hit, collection: string, drafts: Map<string, string>) {
+    const card = this.results.createDiv('pw-analysis-card');
+    if (row.preview) card.createEl('img',{attr:{src:'data:image/jpeg;base64,'+row.preview, width:'80', height:'80', alt:'Detected face'}});
+    card.createEl('button',{text:basename(row.path), attr:{title:row.path}}).onclick = () => this.openPhoto(row,collection);
+    const input = card.createEl('input',{placeholder:'Person name'});
+    input.dataset.face = row.id + '/' + row.key;
+    input.defaultValue = row.guess;
+    input.value = drafts.get(input.dataset.face) ?? row.guess;
+    const confirm = card.createEl('button',{text:'Confirm name'});
+    const skip = card.createEl('button',{text:'Skip', attr:{title:'Remember to skip this face in this photo'}});
+    const review = async (action: 'advanced-skip' | 'advanced-name') => {
+      if (collection !== this.plugin.connectionKey() || this.plugin.busy || this.plugin.scanning) return;
+      this.plugin.busy = true;
+      skip.disabled = confirm.disabled = true;
+      try {
+        await this.plugin.bridge.run(action,{feature:'people',id:row.id,key:row.key,name:input.value});
+        if (collection !== this.plugin.connectionKey()) return;
+        if (this.contentEl.isConnected) await this.show(true);
+        if (action === 'advanced-name') {
+          this.plugin.catalog = await this.plugin.bridge.run('catalog');
+          this.plugin.emit('tags');
+        }
+      } catch (e) { this.status.setText(String(e)); }
+      finally { this.plugin.busy = false; skip.disabled = confirm.disabled = false; }
+    };
+    confirm.onclick = () => review('advanced-name');
+    skip.onclick = () => review('advanced-skip');
   }
   private group(items: Hit[], collection: string) {
     const similar = Boolean(items[0].reason);

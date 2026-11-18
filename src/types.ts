@@ -14,6 +14,7 @@ export interface CatalogInfo {
   albums: { id: number; rootId: number; path: string }[]; pendingCount: number;
 }
 export interface Filters {
+  semantic?: { query: string; catalog: string; hits: {id: number; path: string}[] };
   search?: string; tag?: string; descendants?: boolean; rootId?: string; albumId?: string;
   rating?: string; ratingAtLeast?: boolean; color?: string; pick?: string;
   dateFrom?: string; dateTo?: string; camera?: string; lens?: string; format?: string;

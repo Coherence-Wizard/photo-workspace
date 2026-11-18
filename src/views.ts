@@ -322,13 +322,21 @@ export class BrowserView extends PhotoView {
       compare.addEventListener('pointerdown', () => this.renderPreview(true)); compare.addEventListener('pointerup', () => this.renderPreview()); compare.addEventListener('pointerleave', () => this.renderPreview());
       button(this.toolbar, 'Lucky', () => { this.commitRecipe({ ...this.recipe, auto: 100 }); this.plugin.emit('selection'); }, 'Apply automatic levels');
     } else {
+      if (this.filters.semantic) {
+        this.toolbar.createSpan({text: 'Results for “' + this.filters.semantic.query + '”'});
+        button(this.toolbar, 'Clear search', () => {
+          delete this.filters.semantic; void this.reload(); this.plugin.emit('filters');
+        });
+      }
       button(this.toolbar, 'Connect', () => this.plugin.openSettings());
       button(this.toolbar, 'Refresh', () => { void this.plugin.refresh(); });
       const search = this.toolbar.createEl('input', { type: 'search', placeholder: 'Search photos…', cls: 'pw-toolbar-search' }); search.value = this.filters.search ?? '';
       let searchTimer: ReturnType<typeof setTimeout>; search.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { this.filters.search = search.value; void this.reload(); }, 350); });
       const sort = this.toolbar.createEl('select', { attr: { 'aria-label': 'Sort photos' } });
       for (const [value, text] of [['date', 'Capture date'], ['name', 'Filename'], ['rating', 'Rating'], ['color', 'Color label'], ['pick', 'Pick label'], ['size', 'File size']]) sort.createEl('option', { value, text });
-      sort.value = this.filters.sort ?? 'date'; sort.addEventListener('change', () => { this.filters.sort = sort.value; void this.reload(); });
+      if (this.filters.semantic) sort.createEl('option', {value: 'relevance', text: 'Relevance'});
+      sort.value = this.filters.sort ?? (this.filters.semantic ? 'relevance' : 'date');
+      sort.addEventListener('change', () => { this.filters.sort = sort.value === 'relevance' ? undefined : sort.value; void this.reload(); });
       button(this.toolbar, this.filters.ascending ? '↑' : '↓', () => { this.filters.ascending = !this.filters.ascending; void this.reload(); this.renderToolbar(); }, 'Reverse sort order');
       const size = this.toolbar.createEl('input', { type: 'range', attr: { min: '100', max: '360', step: '10', 'aria-label': 'Thumbnail size', title: 'Thumbnail size' } });
       size.value = String(this.plugin.settings.thumbnailSize); size.addEventListener('input', () => { this.plugin.settings.thumbnailSize = Number(size.value); this.grid.style.setProperty('--pw-thumbnail-size', size.value + 'px'); }); size.addEventListener('change', () => { void this.plugin.save(); });

@@ -443,7 +443,20 @@ class Catalog:
             normal = ','.join(str(tid) for tid in self.tags) or '-1'
             conditions.append(f"((overlayTags IS NOT NULL AND json_array_length(overlayTags)=0) OR (overlayTags IS NULL AND NOT EXISTS(SELECT 1 FROM ImageTags t WHERE t.imageid=b.id AND t.tagid IN ({normal}))))")
         sorts = {'date': 'date', 'name': 'name COLLATE NOCASE', 'rating': 'rating', 'color': 'color', 'pick': 'pick', 'size': 'fileSize'}
-        sort = sorts.get(filters.get('sort', 'date'), 'date')
+        semantic = filters.get('semantic')
+        if semantic is not None:
+            hits = semantic['hits'] if semantic['catalog'] == self.key else []
+            ranks = {int(hit['id']): -index for index, hit in enumerate(hits)}
+            paths = {int(hit['id']): hit['path'] for hit in hits}
+            self.conn.create_function('semantic_rank', 1, ranks.get)
+            def same_photo(iid, name, root_id, relative):
+                return self.path(dict(id=iid, name=name, rootId=root_id, relativePath=relative)) == paths.get(iid)
+            self.conn.create_function('semantic_match', 4, same_photo)
+            slots = ','.join('?' for _ in ranks) or 'NULL'
+            conditions.append(f'id IN ({slots}) AND semantic_match(id,name,rootId,relativePath)')
+            params.extend(ranks)
+            sorts['relevance'] = 'semantic_rank(id)'
+        sort = sorts.get(filters.get('sort') or ('relevance' if semantic is not None else 'date'), 'date')
         direction = 'ASC' if filters.get('ascending') else 'DESC'
         where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
         limit = min(300, max(1, int(filters.get('limit', 120))))

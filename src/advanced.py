@@ -352,6 +352,7 @@ def advanced_request(req):
                 CREATE INDEX IF NOT EXISTS visual_pair_other ON visual_pairs(b);
                 CREATE TABLE IF NOT EXISTS faces(id INTEGER,key TEXT,vector BLOB,preview BLOB);
                 CREATE INDEX IF NOT EXISTS faces_photo ON faces(id);
+                CREATE TABLE IF NOT EXISTS skipped_faces(id INTEGER,key TEXT,PRIMARY KEY(id,key));
                 CREATE TABLE IF NOT EXISTS labels(id INTEGER,key TEXT,name TEXT, PRIMARY KEY(id,key));
             ''')
             action = req['action']
@@ -392,11 +393,14 @@ def advanced_request(req):
                 import heapq
                 scores = ((float(np.frombuffer(v,'float32') @ query),i,p) for i,p,v in db.execute("SELECT id,path,value FROM items WHERE feature='semantic'"))
                 return [dict(id=i,path=p,score=s) for s,i,p in heapq.nlargest(40,scores)]
-            if action == 'advanced-name':
+            if action in ('advanced-name', 'advanced-skip'):
+                face = db.execute("SELECT path,stamp FROM faces JOIN items USING(id) WHERE feature='people' AND key=? AND id=?",(req['key'],req['id'])).fetchone()
+                if not face or adv_stamp(face[0]) != face[1]: raise ValueError('Photo changed. Rescan before reviewing this face.')
+                if action == 'advanced-skip':
+                    db.execute('INSERT OR IGNORE INTO skipped_faces VALUES (?,?)',(req['id'],req['key']))
+                    return True
                 name = req['name'].strip()
                 if not name or any(c in name for c in '/|,\r\n'): raise ValueError('Enter a single person name.')
-                face = db.execute("SELECT path,stamp FROM faces JOIN items USING(id) WHERE feature='people' AND key=? AND id=?",(req['key'],req['id'])).fetchone()
-                if not face or adv_stamp(face[0]) != face[1]: raise ValueError('Photo changed. Rescan before naming this face.')
                 patch = cat.write(req['id'],{'addTags':['People/'+name]},uuid.uuid4().hex) if cat.settings.get('writesEnabled') else None
                 if not patch: raise ValueError('Enable metadata writing to save confirmed People tags.')
                 db.execute('INSERT OR REPLACE INTO labels VALUES (?,?,?)',(req['id'],req['key'],name))
@@ -405,7 +409,7 @@ def advanced_request(req):
             examples = list(db.execute('SELECT DISTINCT name,key,vector FROM labels JOIN faces USING(id,key)'))
             matrix = np.stack([np.frombuffer(e[2],'float32') for e in examples]) if examples else None
             output = []
-            for iid,key,v,preview,path in db.execute("SELECT faces.id,key,vector,preview,path FROM faces JOIN items USING(id) LEFT JOIN labels USING(id,key) WHERE feature='people' AND name IS NULL ORDER BY faces.id,key LIMIT 24 OFFSET ?",(offset,)):
+            for iid,key,v,preview,path in db.execute("SELECT faces.id,key,vector,preview,path FROM faces JOIN items USING(id) LEFT JOIN labels USING(id,key) WHERE feature='people' AND name IS NULL AND NOT EXISTS (SELECT 1 FROM skipped_faces s WHERE s.id=faces.id AND s.key=faces.key) ORDER BY faces.id,key LIMIT 24 OFFSET ?",(offset,)):
                 guess = ''
                 if matrix is not None:
                     scores = matrix @ np.frombuffer(v,'float32')

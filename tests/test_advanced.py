@@ -118,3 +118,51 @@ class AdvancedTests(unittest.TestCase):
                 image.save(path, icc_profile=invalid)
                 self.assertEqual(bridge.oriented_image(path).getpixel((0, 0)), (128,128,128,91))
                 self.assertEqual(bridge.oriented_image(path, exact=True).info['icc_profile'], invalid)
+
+    def test_skip_is_per_face_and_persists_without_writing_metadata(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('Optional people dependencies unavailable')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = fixture(root, count=2)
+            settings['writesEnabled'] = False
+            req = dict(feature='people',settings=settings,dataDir=str(root/'plugin-data'))
+            marker = Path(req['dataDir'])/'advanced/people.ready'
+            marker.parent.mkdir(); marker.touch()
+            results = lambda: bridge.dispatch(dict(req,action='advanced-results'))
+            self.assertEqual(results(), [])
+            cat = bridge.Catalog(bridge.folder_request(req))
+            with closing(cat.conn), closing(sqlite3.connect(cat.data/'analysis-v1.sqlite')) as db, db:
+                for iid in (1,2):
+                    path = cat.photo(iid)['path']
+                    db.execute('INSERT INTO items VALUES(?,?,?,?,?,?)',('people',iid,path,bridge.adv_stamp(path),None,'one'))
+                    for key in ('a','b'):
+                        db.execute('INSERT INTO faces VALUES(?,?,?,?)',(iid,key,np.ones(4,'float32').tobytes(),b'preview'))
+            before = Path(path).read_bytes()
+            skip = dict(req,action='advanced-skip',id=2,key='a')
+            self.assertTrue(bridge.dispatch(skip))
+            self.assertTrue(bridge.dispatch(skip))
+            self.assertEqual([(r['id'],r['key']) for r in results()],[(1,'a'),(1,'b'),(2,'b')])
+            self.assertEqual(before, Path(path).read_bytes())
+
+    def test_semantic_grid_keeps_rank_and_collection_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            req = dict(settings=fixture(root,count=4),dataDir=str(root/'plugin-data'))
+            cat = bridge.Catalog(bridge.folder_request(req))
+            with closing(cat.conn):
+                hits = [dict(id=i,path=cat.photo(i)['path']) for i in (3,1,4)]
+                scope = dict(catalog=cat.key,query='test',hits=hits)
+                def ids(**options):
+                    return [p['id'] for p in cat.query(dict(semantic=scope,**options))['photos']]
+                self.assertEqual(ids(),[3,1,4])
+                self.assertEqual(ids(offset=1,limit=1),[1])
+                self.assertEqual(ids(sort='name',ascending=True),[1,3,4])
+                hits[0]['path'] = 'old/path'
+                self.assertEqual(ids(),[1,4])
+                scope['catalog'] = 'another collection'
+                self.assertEqual(ids(),[])
+                scope.update(catalog=cat.key,hits=[])
+                self.assertEqual(ids(),[])
