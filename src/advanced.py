@@ -69,8 +69,15 @@ def oriented_image(path, exact=False):
             rgba.info['icc_profile'] = img.info.get('icc_profile', b'')
             return rgba
         if img.info.get('icc_profile'):
-            profile = ImageCms.ImageCmsProfile(io.BytesIO(img.info['icc_profile']))
-            rgb = ImageCms.profileToProfile(img.convert('RGB') if img.mode != 'CMYK' else img, profile, ImageCms.createProfile('sRGB'), outputMode='RGB')
+            try:
+                profile = ImageCms.ImageCmsProfile(io.BytesIO(img.info['icc_profile']))
+                mode = img.mode if img.mode in ('CMYK', 'LAB') else 'RGB'
+                if profile.profile.xcolor_space.strip() == 'GRAY' and img.mode in ('1', 'L', 'LA'):
+                    mode = 'L'
+                rgb = ImageCms.profileToProfile(img.convert(mode), profile, ImageCms.createProfile('sRGB'), outputMode='RGB')
+            except (ImageCms.PyCMSError, OSError, ValueError):
+                # Embedded profiles may be damaged or describe a different pixel format.
+                return rgba
             rgb.putalpha(rgba.getchannel('A'))
             return rgb
         return rgba

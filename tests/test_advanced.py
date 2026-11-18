@@ -89,3 +89,32 @@ class AdvancedTests(unittest.TestCase):
                 bridge.dispatch(verify)
             self.assertEqual(scan()['reused'],4)
             self.assertFalse(any(3 in [i['id'] for i in p] for p in results()))
+
+    def test_analysis_converts_gray_profile_and_falls_back_for_unusable_profiles(self):
+        try:
+            from PIL import Image, ImageCms
+        except ImportError:
+            self.skipTest('Optional Pillow dependency unavailable')
+        import struct
+        # Minimal grayscale display profile with a D50 white point and linear tone curve.
+        wtpt = b'XYZ ' + bytes(4) + struct.pack('>3i', 63190, 65536, 54061)
+        curve = b'curv' + bytes(4) + struct.pack('>IH', 1, 256) + bytes(2)
+        header = bytearray(128)
+        header[8:12] = bytes([2, 16, 0, 0])
+        header[12:24] = b'mntrGRAYXYZ '
+        header[36:40] = b'acsp'
+        header[68:80] = wtpt[8:]
+        tags = struct.pack('>I4sII4sII', 2, b'wtpt', 156, len(wtpt), b'kTRC', 176, len(curve))
+        header[:4] = struct.pack('>I', 156 + len(wtpt) + len(curve))
+        profile = bytes(header) + tags + wtpt + curve
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'gray.png'
+            image = Image.new('LA', (4, 4), (128, 91))
+            image.save(path, icc_profile=profile)
+            pixel = bridge.oriented_image(path).getpixel((0, 0))
+            self.assertGreater(pixel[0], 165)  # Linear gray becomes brighter in sRGB.
+            self.assertEqual(pixel[3], 91)
+            for invalid in (b'damaged profile', ImageCms.ImageCmsProfile(ImageCms.createProfile('LAB')).tobytes()):
+                image.save(path, icc_profile=invalid)
+                self.assertEqual(bridge.oriented_image(path).getpixel((0, 0)), (128,128,128,91))
+                self.assertEqual(bridge.oriented_image(path, exact=True).info['icc_profile'], invalid)
