@@ -55,7 +55,7 @@ export class Bridge {
         settled = true; clearTimeout(timer); this.children.delete(child);
         if (error) reject(error); else resolve(value as T);
       };
-      const timer = setTimeout(() => { child.kill(); finish(new Error('The local photo operation timed out. Refresh to recover any completed writes.')); }, ['scan','advanced-install','advanced-scan'].includes(String(request.action)) ? 7_200_000 : request.action === 'write' ? 600_000 : 120_000);
+      const timer = setTimeout(() => { child.kill(); finish(new Error('The local photo operation timed out. Refresh to recover any completed writes.')); }, ['scan','advanced-install','advanced-scan'].includes(String(request.action)) ? 7_200_000 : ['write','advanced-apply-faces'].includes(String(request.action)) ? 600_000 : 120_000);
       child.stdout.on('data', (chunk: Buffer) => {
         out += chunk.toString('utf8');
         if (out.length > 100 * 1024 * 1024) { child.kill(); finish(new Error('Local response exceeded its size limit.')); }

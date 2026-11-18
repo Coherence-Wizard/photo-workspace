@@ -166,3 +166,47 @@ class AdvancedTests(unittest.TestCase):
                 self.assertEqual(ids(),[])
                 scope.update(catalog=cat.key,hits=[])
                 self.assertEqual(ids(),[])
+
+    def test_face_batch_uses_learned_names_and_only_tags_checked_faces(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('Optional people dependencies unavailable')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            req = dict(feature='people',settings=fixture(root,count=6),dataDir=str(root/'plugin-data'))
+            req['settings']['writeMode'] = 'embedded'
+            marker = Path(req['dataDir'])/'advanced/people.ready'
+            marker.parent.mkdir(); marker.touch()
+            def run(action, **args):
+                return bridge.dispatch(dict(req,action=action,**args))
+            self.assertEqual(run('advanced-person-names'), [])
+            cat = bridge.Catalog(bridge.folder_request(req))
+            with closing(cat.conn), closing(sqlite3.connect(cat.data/'analysis-v1.sqlite')) as db, db:
+                paths = {i:Path(cat.photo(i)['path']) for i in range(1,7)}
+                for i, path in paths.items():
+                    db.execute('INSERT INTO items VALUES(?,?,?,?,?,?)',('people',i,str(path),bridge.adv_stamp(path),None,'test'))
+                    for key in (['a','b'] if i==3 else ['a']):
+                        vector = [0,1] if i==2 else [1,0]
+                        db.execute('INSERT INTO faces VALUES(?,?,?,?)',(i,key,np.array(vector,'float32').tobytes(),b'face'))
+                db.executemany('INSERT INTO labels VALUES(?,?,?)',[(1,'a','Alex'),(2,'a','Blair')])
+                db.execute("INSERT INTO skipped_faces VALUES(6,'a')")
+            self.assertEqual(run('advanced-person-names'), ['Alex','Blair'])
+            page = run('advanced-face-matches',name='Alex',fuzz=50)
+            faces = page['faces']
+            self.assertEqual([(f['id'],f['key']) for f in faces],[(3,'a'),(3,'b'),(4,'a'),(5,'a')])
+            self.assertEqual(run('advanced-face-matches',name='Blair')['faces'],[])
+            # File 3 has two selected faces; file 4 stays unchecked; file 5 changes on disk.
+            original = paths[4].read_bytes()
+            paths[5].touch()
+            changed = paths[5].read_bytes()
+            subset = [f for f in faces if f['id'] != 4]
+            reply = run('advanced-apply-faces',name='Alex',faces=subset,catalog=page['catalog'])
+            self.assertEqual(reply['saved'],[3])
+            self.assertEqual([e['id'] for e in reply['errors']],[5])
+            exif = bridge.exif(bridge.exiftool_path(''),['-s3','-XMP-digiKam:TagsList',str(paths[3])])
+            self.assertIn('People/Alex',exif)
+            self.assertEqual(paths[4].read_bytes(),original)
+            self.assertEqual(paths[5].read_bytes(),changed)
+            self.assertEqual([f['id'] for f in run('advanced-face-matches',name='Alex')['faces']],[4,5])
+            self.assertEqual(run('advanced-apply-faces',name='Alex',faces=faces[:2],catalog=page['catalog'])['errors'],[])

@@ -1,4 +1,5 @@
 import { ItemView, Notice, Setting, WorkspaceLeaf } from 'obsidian';
+import { FaceReview, faceReviewType } from './face-review';
 import { basename } from 'node:path';
 import type PhotoWorkspace from './main';
 import type { Photo } from './types';
@@ -41,6 +42,7 @@ export function advancedSettings(el: HTMLElement, plugin: PhotoWorkspace): void 
 }
 
 export function registerAdvanced(plugin: PhotoWorkspace): void {
+  plugin.registerView(faceReviewType, leaf => new FaceReview(leaf, plugin));
   plugin.registerView(reviewType, leaf => new DuplicateReview(leaf, plugin));
   for (const feature of features) {
     plugin.registerView(viewId(feature), leaf => new AnalysisView(leaf, plugin, feature));
@@ -199,6 +201,16 @@ class AnalysisView extends ItemView {
       finally { this.controller = undefined; b.setDisabled(false); }
     })).addButton(b => b.setButtonText('Pause').onClick(() => this.controller?.abort()));
     if (this.feature === 'people') new Setting(this.contentEl).setName('Match fuzziness').setDesc('Higher values suggest looser matches. Confirm a name to teach it.').addSlider(s => s.setLimits(0,100,1).setValue(this.fuzz).setDynamicTooltip().onChange(v => { this.fuzz = v; })).addButton(b => b.setButtonText('Update suggestions').onClick(() => this.show()));
+    if (this.feature === 'people') {
+      new Setting(this.contentEl).addButton(b => b.setButtonText('Review face matches').onClick(async () => {
+        try {
+          const leaf = await this.plugin.ensureView(faceReviewType,'center');
+          await this.app.workspace.revealLeaf(leaf);
+          if (leaf.view instanceof FaceReview) await leaf.view.openReview(this.fuzz);
+        } catch (error) { this.plugin.fail(error); }
+      }));
+      this.register(this.plugin.subscribe('faces-confirmed', () => { void this.show(true); }));
+    }
     if (this.feature === 'semantic') new Setting(this.contentEl).addText(t => {
       t.setPlaceholder('Search photos, e.g. rusty door').onChange(v => this.query = v.trim());
       t.inputEl.addEventListener('keydown', e => { if (e.key === 'Enter') void this.show(); });

@@ -275,6 +275,20 @@ def adv_stamp(path):
     return f'{st.st_size}:{st.st_mtime_ns}'
 
 
+def scan_rows(cat):
+    # Release the catalog read lock between pages so a background scan can coexist with review.
+    last = 0
+    end = cat.conn.execute('SELECT COALESCE(MAX(id),0) FROM Images').fetchone()[0]
+    while last < end:
+        page = cat.conn.execute("""SELECT i.id,i.name,a.relativePath,a.albumRoot AS rootId
+            FROM Images i JOIN Albums a ON i.album=a.id WHERE i.status=1 AND i.category=1
+            AND i.id>? AND i.id<=? ORDER BY i.id LIMIT 256""",(last,end)).fetchall()
+        if not page:
+            break
+        yield from page
+        last = page[-1]['id']
+
+
 def scan_advanced(db, cat, feature, root):
     if feature == 'versions':
         try:
@@ -282,7 +296,7 @@ def scan_advanced(db, cat, feature, root):
             cv2.setNumThreads(1)
         except ImportError as exc:
             raise ValueError('Open Coherence Photo settings → Advanced and choose Repair beside Duplicate wizard to install support for edited versions.') from exc
-    rows = cat.conn.execute('SELECT i.id,i.name,a.relativePath,a.albumRoot AS rootId FROM Images i JOIN Albums a ON i.album=a.id WHERE i.status=1 AND i.category=1')
+    rows = scan_rows(cat)
     total = cat.conn.execute('SELECT COUNT(*) FROM Images WHERE status=1 AND category=1').fetchone()[0]
     faces = face_encoder(root) if feature == 'people' else None
     model = clip_session(root, 'vision') if feature == 'semantic' else None
@@ -312,6 +326,7 @@ def scan_advanced(db, cat, feature, root):
                 if faces:
                     db.execute('DELETE FROM faces WHERE id=?',(iid,))
                     db.executemany('INSERT INTO faces VALUES (?,?,?,?)',[(iid,*f) for f in found])
+                db.commit()
         except (OSError, ValueError, RuntimeError, IndexError) as error:
             errors += 1
             db.execute('DELETE FROM items WHERE feature=? AND id=?',(feature,iid))
@@ -324,6 +339,54 @@ def scan_advanced(db, cat, feature, root):
         db.execute("DELETE FROM visual_pairs WHERE a NOT IN (SELECT id FROM items WHERE feature='versions') OR b NOT IN (SELECT id FROM items WHERE feature='versions')")
     db.execute("DELETE FROM faces WHERE id NOT IN (SELECT id FROM items WHERE feature='people')")
     return dict(processed=count,reused=reused,errors=errors)
+
+
+def confirm_faces(db, cat, iid, keys, name, batch, reviewed=None):
+    if not name or any(c in name for c in '/|,\r\n'):
+        raise ValueError('Enter a single person name.')
+    if not cat.settings.get('writesEnabled'):
+        raise ValueError('Enable metadata writing to save confirmed People tags.')
+    path = cat.path(cat.photo(iid), require=True)
+    indexed = db.execute("SELECT path,stamp FROM items WHERE feature='people' AND id=?", (iid,)).fetchone()
+    if indexed != (path, adv_stamp(path)) or reviewed is not None and reviewed[0] != path:
+        raise ValueError('Photo changed. Rescan before confirming these faces.')
+    available = dict(db.execute("""SELECT faces.key,labels.name FROM faces LEFT JOIN labels USING(id,key)
+        WHERE faces.id=? AND NOT EXISTS (SELECT 1 FROM skipped_faces s WHERE s.id=faces.id AND s.key=faces.key)""", (iid,)))
+    if not keys or any(key not in available or available[key] not in (None, name) for key in keys):
+        raise ValueError('Face was removed, skipped or assigned another name. Reopen the review.')
+    if all(available[key] == name for key in keys):
+        return
+    if reviewed is not None and reviewed != indexed:
+        raise ValueError('Photo changed. Reopen the review.')
+    cat.write(iid, {'addTags':['People/' + name]}, batch)
+    db.executemany('INSERT OR REPLACE INTO labels VALUES (?,?,?)', [(iid,key,name) for key in keys])
+    db.execute("UPDATE items SET stamp=? WHERE feature='people' AND id=?", (adv_stamp(path),iid))
+
+
+def apply_face_batch(db, cat, req):
+    if req['catalog'] != cat.key:
+        raise ValueError('Collection changed. Reopen the review.')
+    if not cat.settings.get('writesEnabled'):
+        raise ValueError('Enable metadata writing to save confirmed People tags.')
+    name = req['name'].strip()
+    if not db.execute('SELECT 1 FROM labels WHERE name=? LIMIT 1',(name,)).fetchone():
+        raise ValueError('Confirm an example of this person first.')
+    by_photo = {}
+    for item in req['faces']:
+        by_photo.setdefault(item['id'], []).append(item)
+    saved, errors = [], []
+    batch = uuid.uuid4().hex
+    for iid, items in by_photo.items():
+        try:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                first = items[0]
+                confirm_faces(db,cat,iid,{item['key'] for item in items},name,batch,(first['path'],first['stamp']))
+            saved.append(iid)
+        except (ValueError, OSError, RuntimeError, sqlite3.Error) as error:
+            errors.append(dict(id=iid,message=str(error)))
+        print('PW_PROGRESS '+json.dumps(dict(processed=len(saved)+len(errors),total=len(by_photo),errors=len(errors))),file=sys.stderr,flush=True)
+    return dict(saved=saved,errors=errors)
 
 
 def advanced_request(req):
@@ -393,28 +456,44 @@ def advanced_request(req):
                 import heapq
                 scores = ((float(np.frombuffer(v,'float32') @ query),i,p) for i,p,v in db.execute("SELECT id,path,value FROM items WHERE feature='semantic'"))
                 return [dict(id=i,path=p,score=s) for s,i,p in heapq.nlargest(40,scores)]
-            if action in ('advanced-name', 'advanced-skip'):
+            if action == 'advanced-person-names':
+                return [name for name, in db.execute('SELECT DISTINCT name FROM labels JOIN faces USING(id,key) ORDER BY name COLLATE NOCASE')]
+            if action == 'advanced-apply-faces':
+                return apply_face_batch(db,cat,req)
+            if action == 'advanced-name':
+                db.execute('BEGIN IMMEDIATE')
+                confirm_faces(db,cat,req['id'],[req['key']],req['name'].strip(),uuid.uuid4().hex)
+                return True
+            if action == 'advanced-skip':
                 face = db.execute("SELECT path,stamp FROM faces JOIN items USING(id) WHERE feature='people' AND key=? AND id=?",(req['key'],req['id'])).fetchone()
                 if not face or adv_stamp(face[0]) != face[1]: raise ValueError('Photo changed. Rescan before reviewing this face.')
-                if action == 'advanced-skip':
-                    db.execute('INSERT OR IGNORE INTO skipped_faces VALUES (?,?)',(req['id'],req['key']))
-                    return True
-                name = req['name'].strip()
-                if not name or any(c in name for c in '/|,\r\n'): raise ValueError('Enter a single person name.')
-                patch = cat.write(req['id'],{'addTags':['People/'+name]},uuid.uuid4().hex) if cat.settings.get('writesEnabled') else None
-                if not patch: raise ValueError('Enable metadata writing to save confirmed People tags.')
-                db.execute('INSERT OR REPLACE INTO labels VALUES (?,?,?)',(req['id'],req['key'],name))
-                db.execute("UPDATE items SET stamp=? WHERE feature='people' AND id=?",(adv_stamp(face[0]),req['id']))
+                db.execute('INSERT OR IGNORE INTO skipped_faces VALUES (?,?)',(req['id'],req['key']))
                 return True
             examples = list(db.execute('SELECT DISTINCT name,key,vector FROM labels JOIN faces USING(id,key)'))
             matrix = np.stack([np.frombuffer(e[2],'float32') for e in examples]) if examples else None
+            batch_review = action == 'advanced-face-matches'
             output = []
-            for iid,key,v,preview,path in db.execute("SELECT faces.id,key,vector,preview,path FROM faces JOIN items USING(id) LEFT JOIN labels USING(id,key) WHERE feature='people' AND name IS NULL AND NOT EXISTS (SELECT 1 FROM skipped_faces s WHERE s.id=faces.id AND s.key=faces.key) ORDER BY faces.id,key LIMIT 24 OFFSET ?",(offset,)):
+            after = req.get('after') or [0, '']
+            sql = """SELECT faces.id,key,vector,preview,path,stamp FROM faces JOIN items USING(id)
+                LEFT JOIN labels USING(id,key) WHERE feature='people' AND name IS NULL
+                AND NOT EXISTS (SELECT 1 FROM skipped_faces s WHERE s.id=faces.id AND s.key=faces.key)
+                AND (faces.id,faces.key)>(?,?) ORDER BY faces.id,faces.key"""
+            params = list(after)
+            if not batch_review:
+                sql += ' LIMIT 24 OFFSET ?'
+                params.append(offset)
+            for iid,key,v,preview,path,stamp in db.execute(sql,params):
                 guess = ''
                 if matrix is not None:
                     scores = matrix @ np.frombuffer(v,'float32')
                     best = int(np.argmax(scores))
                     if scores[best] >= .65 - .003 * float(req.get('fuzz',50)): guess = examples[best][0]
-                output.append(dict(id=iid,key=key,path=path,preview=base64.b64encode(preview).decode(),guess=guess))
+                if batch_review and (guess != req['name'] or cat.locations.get(str(iid), '') is None):
+                    continue
+                if batch_review and len(output) == 48:
+                    return dict(catalog=cat.key,faces=output,more=True)
+                output.append(dict(id=iid,key=key,path=path,stamp=stamp,preview=base64.b64encode(preview).decode(),guess=guess))
+            if batch_review:
+                return dict(catalog=cat.key,faces=output,more=False)
             return output
     finally: cat.conn.close()
