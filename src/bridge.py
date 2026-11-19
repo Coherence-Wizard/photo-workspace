@@ -127,6 +127,13 @@ def listify(value):
 PHOTO_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp', '.avif', '.heic', '.heif', '.gif', '.bmp', '.dng', '.cr2', '.cr3', '.nef', '.arw', '.orf', '.rw2', '.raf', '.pef'}
 
 
+def visible_photo_name(name, show_hidden):
+    if not name.startswith('.'):
+        return True
+    # Staged edits are private working copies, even when hidden photos are shown.
+    return show_hidden and not name.startswith(('.photo-workspace-', '.photo-edit-', '.photo-undo-'))
+
+
 def folder_request(request, scan=False):
     """Index user-selected photos locally. This rebuildable index belongs to the plugin."""
     settings = dict(request.get('settings', {}))
@@ -174,7 +181,7 @@ def folder_request(request, scan=False):
                 dirs[:] = [d for d in dirs if not d.startswith('.') and not (Path(base) / d).is_symlink()]
                 for name in names:
                     path = Path(base) / name
-                    if name.startswith('.') or path.suffix.lower() not in PHOTO_EXTENSIONS or path.is_symlink():
+                    if not visible_photo_name(name, settings.get('showHiddenPhotos', False)) or path.suffix.lower() not in PHOTO_EXTENSIONS or path.is_symlink():
                         continue
                     rel = path.relative_to(root).as_posix()
                     stat = path.stat()
@@ -286,6 +293,12 @@ class Catalog:
             elif parts:
                 self.tags[tid] = '/'.join(parts)
         # TEMP is writable; main remains protected by SQLite's read-only connection.
+        show_hidden = self.settings.get('showHiddenPhotos', False)
+        self.conn.create_function('photo_name_visible', 1, lambda name: visible_photo_name(name, show_hidden))
+        excluded = [str(int(iid)) for iid, path in self.locations.items()
+                    if path is None or not visible_photo_name(os.path.basename(path), show_hidden)]
+        self.conn.execute('CREATE TEMP VIEW visible_images AS SELECT * FROM Images WHERE status=1 AND category=1 '
+                          'AND photo_name_visible(name) AND id NOT IN (' + (','.join(excluded) or '-1') + ')')
         self.conn.execute('CREATE TEMP TABLE overlay (imageid INTEGER PRIMARY KEY, rating INTEGER, color INTEGER, pick INTEGER, title TEXT, caption TEXT, tags TEXT)')
         for iid, value in self.pending.items():
             m = value['metadata']
@@ -341,12 +354,12 @@ class Catalog:
           {camera} AS camera,{lens} AS lens,{gps} AS hasGps,
           COALESCE(o.title,{title}) AS title,COALESCE(o.caption,{caption}) AS caption,
           o.tags AS overlayTags, o.imageid AS pendingId
-          FROM Images i JOIN Albums a ON a.id=i.album
+          FROM visible_images i JOIN Albums a ON a.id=i.album
           LEFT JOIN ImageInformation info ON info.imageid=i.id
           LEFT JOIN overlay o ON o.imageid=i.id
           {'LEFT JOIN ImageMetadata m ON m.imageid=i.id' if 'ImageMetadata' in self.tables else ''}
           {'LEFT JOIN ImagePositions p ON p.imageid=i.id' if 'ImagePositions' in self.tables else ''}
-          WHERE i.status=1 AND i.category=1 AND i.id NOT IN ({','.join(str(int(iid)) for iid, value in self.locations.items() if value is None) or '-1'})'''
+          '''
 
     def decorate(self, rows):
         if not rows:
@@ -481,7 +494,7 @@ class Catalog:
             row['suggestions'] = []
             roots.append(row)
         tag_counts, folder_counts = {}, {}
-        visible = {r['id']: r for r in self.conn.execute("SELECT i.id,a.albumRoot AS rootId,a.relativePath FROM Images i JOIN Albums a ON a.id=i.album WHERE i.status=1 AND i.category=1") if self.locations.get(str(r['id']), '') is not None}
+        visible = {r['id']: r for r in self.conn.execute("SELECT i.id,a.albumRoot AS rootId,a.relativePath FROM visible_images i JOIN Albums a ON a.id=i.album")}
         assigned = {}
         for row in self.conn.execute('SELECT imageid,tagid FROM ImageTags'):
             if row['imageid'] in visible and row['tagid'] in self.tags:
@@ -505,7 +518,7 @@ class Catalog:
         return {'key': self.key, 'version': version[0] if version else 'unknown', 'roots': roots,
                 'tags': sorted(tag_counts, key=str.casefold), 'tagCounts': tag_counts, 'folderCounts': folder_counts,
                 'albums': [dict(r) for r in self.conn.execute('SELECT id,albumRoot AS rootId,relativePath AS path FROM Albums ORDER BY relativePath')],
-                'count': self.conn.execute('SELECT COUNT(*) FROM (' + self.base_sql() + ')').fetchone()[0],
+                'count': len(visible),
                 'pendingCount': len(self.pending)}
 
     def metadata(self, photo):
@@ -895,9 +908,9 @@ def dispatch(request):
             descendants = request.get('descendants', True)
             def matches(value): return any(value == tag or (descendants and value.startswith(tag + '/')) for tag in tags)
             tag_ids = [str(int(tid)) for tid, path in cat.tags.items() if matches(path)]
-            ids = {row[0] for row in cat.conn.execute("SELECT DISTINCT i.id FROM Images i JOIN Albums a ON a.id=i.album JOIN ImageTags t ON t.imageid=i.id LEFT JOIN overlay o ON o.imageid=i.id WHERE i.status=1 AND i.category=1 AND o.imageid IS NULL AND t.tagid IN (" + (','.join(tag_ids) or '-1') + ')')}
+            ids = {row[0] for row in cat.conn.execute("SELECT DISTINCT i.id FROM visible_images i JOIN Albums a ON a.id=i.album JOIN ImageTags t ON t.imageid=i.id LEFT JOIN overlay o ON o.imageid=i.id WHERE i.status=1 AND i.category=1 AND o.imageid IS NULL AND t.tagid IN (" + (','.join(tag_ids) or '-1') + ')')}
             for iid, pending in cat.pending.items():
-                if any(matches(tag) for tag in pending['metadata']['tags']) and cat.conn.execute('SELECT 1 FROM Images i JOIN Albums a ON a.id=i.album WHERE i.id=? AND i.status=1 AND i.category=1', (int(iid),)).fetchone(): ids.add(int(iid))
+                if any(matches(tag) for tag in pending['metadata']['tags']) and cat.conn.execute('SELECT 1 FROM visible_images i JOIN Albums a ON a.id=i.album WHERE i.id=? AND i.status=1 AND i.category=1', (int(iid),)).fetchone(): ids.add(int(iid))
             return sorted(iid for iid in ids if cat.locations.get(str(iid), '') is not None)
         if action == 'write':
             if not cat.settings.get('writesEnabled'):

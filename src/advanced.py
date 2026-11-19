@@ -278,11 +278,10 @@ def adv_stamp(path):
 def scan_rows(cat):
     # Release the catalog read lock between pages so a background scan can coexist with review.
     last = 0
-    end = cat.conn.execute('SELECT COALESCE(MAX(id),0) FROM Images').fetchone()[0]
+    end = cat.conn.execute('SELECT COALESCE(MAX(id),0) FROM visible_images').fetchone()[0]
     while last < end:
         page = cat.conn.execute("""SELECT i.id,i.name,a.relativePath,a.albumRoot AS rootId
-            FROM Images i JOIN Albums a ON i.album=a.id WHERE i.status=1 AND i.category=1
-            AND i.id>? AND i.id<=? ORDER BY i.id LIMIT 256""",(last,end)).fetchall()
+            FROM visible_images i JOIN Albums a ON i.album=a.id WHERE i.id>? AND i.id<=? ORDER BY i.id LIMIT 256""",(last,end)).fetchall()
         if not page:
             break
         yield from page
@@ -297,7 +296,7 @@ def scan_advanced(db, cat, feature, root):
         except ImportError as exc:
             raise ValueError('Open Coherence Photo settings → Advanced and choose Repair beside Duplicate wizard to install support for edited versions.') from exc
     rows = scan_rows(cat)
-    total = cat.conn.execute('SELECT COUNT(*) FROM Images WHERE status=1 AND category=1').fetchone()[0]
+    total = cat.conn.execute('SELECT COUNT(*) FROM visible_images').fetchone()[0]
     faces = face_encoder(root) if feature == 'people' else None
     model = clip_session(root, 'vision') if feature == 'semantic' else None
     count = errors = reused = 0
@@ -333,7 +332,7 @@ def scan_advanced(db, cat, feature, root):
         if count % 25 == 0:
             db.commit()
             print('PW_PROGRESS '+json.dumps(dict(processed=count,total=total,errors=errors)),file=sys.stderr,flush=True)
-    db.execute('DELETE FROM items WHERE feature=? AND generation<>?',(feature,generation))
+    db.execute('DELETE FROM items WHERE feature=? AND generation<>? AND name_in_scope(path)',(feature,generation))
     if feature == 'versions':
         db.execute("DELETE FROM visual_keys WHERE id NOT IN (SELECT id FROM items WHERE feature='versions')")
         db.execute("DELETE FROM visual_pairs WHERE a NOT IN (SELECT id FROM items WHERE feature='versions') OR b NOT IN (SELECT id FROM items WHERE feature='versions')")
@@ -426,6 +425,15 @@ def advanced_request(req):
                 CREATE TABLE IF NOT EXISTS skipped_faces(id INTEGER,key TEXT,PRIMARY KEY(id,key));
                 CREATE TABLE IF NOT EXISTS labels(id INTEGER,key TEXT,name TEXT, PRIMARY KEY(id,key));
             ''')
+            show_hidden = cat.settings.get('showHiddenPhotos', False)
+            db.create_function('name_in_scope', 1, lambda path: visible_photo_name(os.path.basename(path), show_hidden))
+            def review_visible(iid, path):
+                if not visible_photo_name(os.path.basename(path), show_hidden):
+                    return False
+                override = cat.locations.get(str(iid), '')
+                return override is not None and (not override or visible_photo_name(os.path.basename(override), show_hidden))
+            db.create_function('review_visible', 2, review_visible)
+            db.execute('CREATE TEMP VIEW review_items AS SELECT * FROM items WHERE review_visible(id,path)')
             action = req['action']
             versions = feature == 'duplicates' and req.get('mode') == 'versions'
             if action == 'advanced-scan': return scan_advanced(db,cat,'versions' if versions else feature,root)
@@ -445,12 +453,11 @@ def advanced_request(req):
                         path = cat.path(photo, require=True)
                         if path != item['path'] or pixel_digest(oriented_image(path, exact=True)) != req['hash']: raise ValueError('Group changed. Rescan before removing copies.')
                     return True
-                db.create_function('photo_present', 1, lambda iid: cat.locations.get(str(iid), '') is not None)
-                groups = db.execute("SELECT value FROM items WHERE feature='duplicates' AND photo_present(id) GROUP BY value HAVING COUNT(*)>1 ORDER BY value LIMIT 10 OFFSET ?",(offset,))
+                groups = db.execute("SELECT value FROM review_items WHERE feature='duplicates' GROUP BY value HAVING COUNT(*)>1 ORDER BY value LIMIT 10 OFFSET ?",(offset,))
                 output = []
                 for h, in groups:
                     group = []
-                    for iid,path in db.execute("SELECT id,path FROM items WHERE feature='duplicates' AND value=? ORDER BY path",(h,)):
+                    for iid,path in db.execute("SELECT id,path FROM review_items WHERE feature='duplicates' AND value=? ORDER BY path",(h,)):
                         if cat.locations.get(str(iid), '') is None: continue
                         try: photo = cat.photo(iid)
                         except ValueError: continue
@@ -462,7 +469,7 @@ def advanced_request(req):
             if feature == 'semantic':
                 query = clip_text(root,req['query'])
                 import heapq
-                scores = ((float(np.frombuffer(v,'float32') @ query),i,p) for i,p,v in db.execute("SELECT id,path,value FROM items WHERE feature='semantic'"))
+                scores = ((float(np.frombuffer(v,'float32') @ query),i,p) for i,p,v in db.execute("SELECT id,path,value FROM review_items WHERE feature='semantic'"))
                 limit = req['settings'].get('semanticResultLimit', 500)
                 if type(limit) is not int or not 1 <= limit <= 10000:
                     raise ValueError('Choose a result limit between 1 and 10,000.')
@@ -505,7 +512,7 @@ def advanced_request(req):
             total = beyond_cursor = 0
             sql = """SELECT faces.rowid,faces.id,key,vector,path,stamp,
                 (SELECT json_group_array(e.name) FROM face_exclusions e WHERE e.id=faces.id AND e.key=faces.key)
-                FROM faces JOIN items USING(id)
+                FROM faces JOIN review_items USING(id)
                 LEFT JOIN labels USING(id,key) WHERE feature='people' AND name IS NULL
                 AND NOT EXISTS (SELECT 1 FROM skipped_faces s WHERE s.id=faces.id AND s.key=faces.key)
                 ORDER BY faces.id,faces.key"""

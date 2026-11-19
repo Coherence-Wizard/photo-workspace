@@ -20,6 +20,19 @@ export function advancedSettings(el: HTMLElement, plugin: PhotoWorkspace): void 
   const section = el.createEl('details', {cls:'pw-advanced-settings'});
   section.createEl('summary', { text: 'Advanced' });
   section.createEl('p', { text: 'Set up the tools you want, then open them from the command palette. Setup downloads packages from PyPI and models from Hugging Face into this vault’s plugin folder. Searches and photo scans run locally.' });
+  new Setting(section).setName('Show hidden photos')
+    .setDesc('Include photos whose filenames start with a period. Changing this setting scans your photo folder. Run the relevant advanced scan to analyze newly discovered photos.')
+    .addToggle(toggle => toggle.setValue(plugin.settings.showHiddenPhotos).onChange(async value => {
+      if (plugin.busy || plugin.scanning) {
+        toggle.setValue(plugin.settings.showHiddenPhotos);
+        new Notice('Wait for the current photo operation to finish, then try again.');
+        return;
+      }
+      plugin.settings.showHiddenPhotos = value;
+      await plugin.save();
+      plugin.emit('photo-visibility');
+      if (plugin.hasConnection()) await plugin.refresh();
+    }));
   for (const feature of features) {
     const setting = new Setting(section).setName(titles[feature]).setDesc(descriptions[feature]);
     const status = section.createEl('small', { attr: { role: 'status' } });
@@ -136,7 +149,15 @@ class DuplicateReview extends ItemView {
   getViewType() { return reviewType; }
   getDisplayText() { return 'Compare photos'; }
   getIcon() { return 'columns-2'; }
-  async onOpen() { this.contentEl.setText('Choose Compare side by side in the Duplicate wizard.'); }
+  async onOpen() {
+    const reset = () => {
+      this.items = [];
+      this.observer?.disconnect();
+      this.contentEl.setText('Choose Compare side by side in the Duplicate wizard.');
+    };
+    reset();
+    this.register(this.plugin.subscribe('photo-visibility', reset));
+  }
   async onClose() { this.observer?.disconnect(); }
   removeCopy(collection: string, id: number) {
     if (this.collection === collection && this.items.some(item => item.id === id)) {
@@ -259,6 +280,10 @@ class AnalysisView extends ItemView {
     if (this.feature === 'duplicates') {
       this.register(this.plugin.subscribe('duplicate-removed', () => { void this.show(); }));
     }
+    this.register(this.plugin.subscribe('photo-visibility', () => {
+      this.offset = 0;
+      if (this.feature !== 'semantic') void this.show();
+    }));
     this.results = this.contentEl.createDiv('pw-analysis-results');
     await this.show();
   }

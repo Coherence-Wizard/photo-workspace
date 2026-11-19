@@ -69,6 +69,28 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual([p['id'] for p in self.call('query', filters={'folderAbsolute': str(root / 'Nested')})['photos']], [1])
         self.assertEqual(self.call('catalog')['folderCounts'][os.path.normcase(str((root / 'Nested').resolve()))], 1)
 
+    def test_hidden_photos_toggle_preserves_ids_and_skips_internal_files(self):
+        self.require_exiftool()
+        folder = self.directory / 'Collection'
+        pixels = (folder / 'Landscape-01.png').read_bytes()
+        for name in ('.portrait.png', '.photo-workspace-test.png', '.photo-edit-test.png', '.photo-undo-test.png'):
+            (folder / name).write_bytes(pixels)
+        hidden_dir = folder/'.hidden-folder'
+        hidden_dir.mkdir()
+        (hidden_dir/'photo.png').write_bytes(pixels)
+        self.assertEqual(self.call('scan')['count'], 4)
+        self.settings['showHiddenPhotos'] = True
+        self.assertEqual(self.call('scan')['count'], 5)
+        photos = self.call('query', filters={})['photos']
+        hidden = next(p for p in photos if p['name'] == '.portrait.png')
+        self.settings['showHiddenPhotos'] = False
+        self.assertEqual(self.call('catalog')['count'], 4)
+        self.assertNotIn(hidden['id'], [p['id'] for p in self.call('query', filters={})['photos']])
+        self.call('scan')
+        self.settings['showHiddenPhotos'] = True
+        self.call('scan')
+        self.assertEqual(self.call('photo', id=hidden['id'])['name'], '.portrait.png')
+
     def test_folder_scan_keeps_valid_metadata_when_one_photo_is_broken(self):
         tool = self.require_exiftool()
         root = self.directory / 'Collection'

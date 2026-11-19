@@ -117,6 +117,8 @@ Coherence Photo is an independent community project, not an official Obsidian pr
 
 ## Optional advanced tools
 
+Photos with a leading period in the filename are hidden by default in the library and advanced reviews. Turn on **Settings → Coherence Photo → Advanced → Show hidden photos** to include them. This scans the photo folder. Run **Scan collection** in an advanced tool to analyze newly discovered images. Hidden folders and temporary editing files are always skipped.
+
 Expand **Advanced** at the bottom of Coherence Photo settings and select **Set up** beside each tool you want. Setup uses a private Python environment in the vault’s plugin data directory and downloads packages from PyPI. The two recognition tools also download checksum-verified models from Hugging Face. Python 3.12 is a good choice if your system Python lacks compatible wheels. Open each tool from the command palette, then choose **Scan collection** in its sidebar tab. Progress is cached in batches so a paused scan can resume. Photos, search text, face examples, and index data stay on the computer.
 
 If an advanced tool stops opening, look at the message in its tab. If it names your vault or drive, reconnect the drive, unlock it if prompted, and open the vault folder in Finder or File Explorer. Click **Try again** in the tab. If the message names a missing helper, click **Open setup instructions**. This takes you directly to the Python instructions or to **Set up** or **Repair** beside the affected tool.

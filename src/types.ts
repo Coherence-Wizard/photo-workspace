@@ -40,6 +40,7 @@ export interface Settings {
   writesEnabled: boolean;
   writeMode: 'sidecar' | 'embedded'; sidecarNaming: 'full' | 'stem';
   includeSubfolders: boolean;
+  showHiddenPhotos: boolean;
   faceReviewBatchSize: number;
   semanticResultLimit: number;
   thumbnailSize: number; savedFilters: { name: string; filters: Filters }[];
@@ -49,7 +50,7 @@ export interface Settings {
 }
 export const DEFAULT_SETTINGS: Settings = {
   photoFolder: '', pythonPath: '', exiftoolPath: '', writesEnabled: false,
-  faceReviewBatchSize: 48,
+  showHiddenPhotos: false, faceReviewBatchSize: 48,
   semanticResultLimit: 500,
   includeSubfolders: true, writeMode: 'embedded', sidecarNaming: 'full', thumbnailSize: 180,
   savedFilters: [], recipes: {}, exportFolder: 'Photo exports', customTags: {},

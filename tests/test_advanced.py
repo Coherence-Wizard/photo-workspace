@@ -245,6 +245,16 @@ class AdvancedTests(unittest.TestCase):
             self.assertEqual(run('advanced-face-matches', name='Alex')['total'], 1)
             range_change(faces[:3], False)
             self.assertEqual(run('advanced-face-matches', name='Alex')['total'], 4)
+            # Cached dot-prefixed previews disappear from both review surfaces without rescanning.
+            with closing(sqlite3.connect(cat.data/'analysis-v1.sqlite')) as db, db:
+                db.execute("UPDATE items SET path=? WHERE feature='people' AND id=3", (str(paths[3].with_name('.face.png')),))
+            self.assertEqual(run('advanced-face-matches',name='Alex')['total'], 2)
+            self.assertNotIn(3, [f['id'] for f in run('advanced-results')])
+            req['settings']['showHiddenPhotos'] = True
+            self.assertEqual(run('advanced-face-matches',name='Alex')['total'], 4)
+            with closing(sqlite3.connect(cat.data/'analysis-v1.sqlite')) as db, db:
+                db.execute("UPDATE items SET path=? WHERE feature='people' AND id=3", (str(paths[3]),))
+            req['settings']['showHiddenPhotos'] = False
             # File 3 has two selected faces; file 4 stays unchecked; file 5 changes on disk.
             original = paths[4].read_bytes()
             paths[5].touch()

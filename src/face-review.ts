@@ -10,15 +10,22 @@ interface Matches { catalog: string; faces: Face[]; more: boolean; total: number
 export class FaceReview extends ItemView {
   private revision = 0;
   private applying = false;
+  private reviewFuzz?: number;
   constructor(leaf: WorkspaceLeaf, private plugin: PhotoWorkspace) { super(leaf); }
   getViewType() { return faceReviewType; }
   getDisplayText() { return 'Review face matches'; }
   getIcon() { return 'users'; }
-  async onOpen() { this.contentEl.setText('Open Review face matches from People recognition.'); }
+  async onOpen() {
+    this.contentEl.setText('Open Review face matches from People recognition.');
+    this.register(this.plugin.subscribe('photo-visibility', () => {
+      if (this.reviewFuzz !== undefined) void this.openReview(this.reviewFuzz, this.contentEl.querySelector('select')?.value);
+    }));
+  }
   async onClose() { this.revision++; }
 
-  async openReview(fuzz: number) {
+  async openReview(fuzz: number, preferredName?: string) {
     if (this.applying) return;
+    this.reviewFuzz = fuzz;
     const revision = ++this.revision;
     const collection = this.plugin.connectionKey();
     this.contentEl.empty();
@@ -38,7 +45,7 @@ export class FaceReview extends ItemView {
       body.setText('Confirm a name on a face in People recognition, then reopen this review.');
       return;
     }
-    let person = names[0];
+    let person = preferredName && names.includes(preferredName) ? preferredName : names[0];
     chooser.addDropdown(menu => {
       menu.selectEl.setAttribute('aria-label', 'Person to review');
       for (const name of names) menu.addOption(name, name);
