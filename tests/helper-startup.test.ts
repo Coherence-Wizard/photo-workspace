@@ -25,3 +25,27 @@ test('reconnecting a vault lets the same pane retry and identify the actual miss
   await assert.rejects(bridge.run('advanced-results', {feature:'people'}), {section:'advanced', message:/Repair.*People recognition/});
   await assert.rejects(bridge.run('advanced-status', {feature:'people'}), {section:'setup', message:/saved location.*Check helpers/});
 });
+
+test('face tagging delivers helper progress when desktop window timers return numbers', async t => {
+  const vault = await mkdtemp(join(tmpdir(), 'photo-progress-'));
+  t.after(() => rm(vault, {recursive:true, force:true}));
+  const nativeRequire = createRequire(import.meta.url);
+  const runtime = {exports:{} as typeof import('../src/bridge')};
+  const run = new Function('require', 'module', 'exports', 'setTimeout', 'clearTimeout', code);
+  const report = {processed:2, total:3, errors:0};
+  const helper = `
+    process.stdin.resume();
+    process.stdin.once('end', () => {
+      console.error('PW_PROGRESS ' + JSON.stringify(${JSON.stringify(report)}));
+      console.log(JSON.stringify({ok:true,result:true}));
+    });
+  `;
+  run((name: string) => name === 'node:child_process'
+    ? {spawn: (_command: string, _args: string[], options: object) =>
+        nativeRequire(name).spawn(process.execPath, ['-e', helper], options)}
+    : nativeRequire(name), runtime, runtime.exports, () => 1, () => {});
+  const bridge = new runtime.exports.Bridge(() => ({} as import('../src/types').Settings), join(vault, 'data'), vault);
+  const updates: unknown[] = [];
+  assert.equal(await bridge.run('advanced-apply-faces', {feature:'people'}, update => updates.push(update)), true);
+  assert.deepEqual(updates, [report]);
+});

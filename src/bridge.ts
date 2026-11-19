@@ -1,5 +1,6 @@
 import { spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { clearTimeout, setTimeout } from 'node:timers';
 import { mkdir, writeFile, rename } from 'node:fs/promises';
 import { basename, join, parse } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -89,11 +90,12 @@ export class Bridge {
         const text = chunk.toString('utf8'); err = (err + text).slice(-8000); progressBuffer += text;
         const lines = progressBuffer.split('\n'); progressBuffer = lines.pop() ?? '';
         for (const line of lines) if (line.startsWith('PW_PROGRESS ')) {
-          try {
-            const update = JSON.parse(line.slice(12));
-            if (request.action === 'advanced-apply-faces' && !settled) timer.refresh();
-            progress?.(update);
-          } catch { /* Non-progress diagnostics remain available in err. */ }
+          let update;
+          try { update = JSON.parse(line.slice(12)); }
+          catch { continue; }
+          if (settled) continue;
+          if (request.action === 'advanced-apply-faces') timer.refresh();
+          progress?.(update);
         }
       });
       child.on('error', finish);
