@@ -229,3 +229,16 @@ class AdvancedTests(unittest.TestCase):
             exclude('Alex',False)
             self.assertEqual(guess(),'Alex')
             self.assertEqual(paths[4].read_bytes(),original)
+
+            # The count includes every pending matching face even on later pages.
+            with closing(sqlite3.connect(cat.data/'analysis-v1.sqlite')) as db, db:
+                v = np.array([1,0], 'float32').tobytes()
+                db.executemany('INSERT INTO faces VALUES(?,?,?,?)', [(4,str(n),v,b'face') for n in range(50)])
+            page = run('advanced-face-matches',name='Alex')
+            self.assertEqual((page['total'],len(page['faces']),page['more']), (52,48,True))
+            last = page['faces'][-1]
+            following = run('advanced-face-matches',name='Alex',after=[last['id'],last['key']])
+            self.assertEqual((following['total'],len(following['faces']),following['more']), (52,4,False))
+            self.assertEqual(run('advanced-face-matches',name='Blair')['total'],0)
+            exclude('Alex',True)
+            self.assertEqual(run('advanced-face-matches',name='Alex',countOnly=True)['total'],51)

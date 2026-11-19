@@ -4,7 +4,7 @@ import type PhotoWorkspace from './main';
 
 export const faceReviewType = 'photo-workspace-face-review';
 interface Face { id: number; key: string; path: string; stamp: string; preview: string }
-interface Matches { catalog: string; faces: Face[]; more: boolean }
+interface Matches { catalog: string; faces: Face[]; more: boolean; total: number }
 
 export class FaceReview extends ItemView {
   private revision = 0;
@@ -43,13 +43,18 @@ export class FaceReview extends ItemView {
       for (const name of names) menu.addOption(name, name);
       menu.setValue(person).onChange(value => { person = value; void load(); });
     });
+    const countLabel = chooser.controlEl.createSpan({cls:'pw-face-count', attr:{role:'status',title:'Faces awaiting review at the current match fuzziness'}});
+    const showCount = (n: number) => countLabel.setText(n.toLocaleString() + (n === 1 ? ' matching face' : ' matching faces'));
     const load = async (after?: [number,string], summary = '') => {
       const token = ++this.revision;
+      countLabel.setText('Counting…');
       body.setText('Finding matches…');
       try {
         const result = await this.plugin.bridge.run<Matches>('advanced-face-matches',{feature:'people',name:person,fuzz,after});
         if (token !== this.revision) return;
         if (collection !== this.plugin.connectionKey()) throw new Error('Collection changed. Reopen the review.');
+        let total = result.total;
+        showCount(total);
         body.empty();
         if (summary) body.createEl('p', {text:summary,attr:{role:'status'}});
         this.contentEl.scrollTop = 0;
@@ -92,6 +97,8 @@ export class FaceReview extends ItemView {
               await this.plugin.bridge.run('advanced-face-exclusion', {
                 feature:'people',catalog:result.catalog,name,id:face.id,key:face.key,path:face.path,excluded
               });
+              total += excluded ? -1 : 1;
+              if (token === this.revision) showCount(total);
               this.plugin.emit('face-exclusions-changed');
             } catch (error) {
               check.checked = excluded;
@@ -121,6 +128,8 @@ export class FaceReview extends ItemView {
             for (const face of selected) {
               if (reply.saved.includes(face.id)) { selected.delete(face); cards.get(face)?.remove(); count++; }
             }
+            total -= count;
+            if (token === this.revision) showCount(total);
             const message = 'Tagged ' + count + (count === 1 ? ' face in ' : ' faces in ') + reply.saved.length + (reply.saved.length === 1 ? ' photo.' : ' photos.');
             status.setText(message);
             if (!reply.errors.length) completed = message;
@@ -128,6 +137,11 @@ export class FaceReview extends ItemView {
             if (reply.saved.length && collection === this.plugin.connectionKey()) {
               this.plugin.catalog = await this.plugin.bridge.run('catalog');
               this.plugin.emit('tags'); this.plugin.emit('faces-confirmed');
+              if (reply.errors.length && token === this.revision) {
+                const recount = await this.plugin.bridge.run<Matches>('advanced-face-matches',{feature:'people',name,fuzz,countOnly:true});
+                total = recount.total;
+                if (token === this.revision) showCount(total);
+              }
             }
           } catch (error) { status.setText(String(error)); }
           finally {
@@ -140,7 +154,7 @@ export class FaceReview extends ItemView {
           }
         };
         topApply.onclick = bottomApply.onclick = submit;
-      } catch (error) { if (token === this.revision) body.setText(String(error)); }
+      } catch (error) { if (token === this.revision) { countLabel.empty(); body.setText(String(error)); } }
     };
     await load();
   }

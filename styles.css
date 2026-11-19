@@ -145,3 +145,5 @@
 .pw-face-grid label { display: grid; grid-template-columns: auto 1fr; align-content: start; align-items: baseline; gap: 6px; padding: 8px; border-radius: 6px; background: var(--background-secondary); cursor: pointer; }
 .pw-face-grid img { grid-column: 1 / -1; width: 100%; height: auto; aspect-ratio: 1; }
 .pw-face-grid span { overflow-wrap: anywhere; font-size: var(--font-ui-small); }
+
+.pw-face-count { color: var(--text-muted); font-size: var(--font-ui-small); font-variant-numeric: tabular-nums; }

@@ -491,32 +491,45 @@ def advanced_request(req):
             matrix = np.stack([np.frombuffer(e[2],'float32') for e in examples]) if examples else None
             batch_review = action == 'advanced-face-matches'
             output = []
-            after = req.get('after') or [0, '']
-            sql = """SELECT faces.id,key,vector,preview,path,stamp,
+            after = tuple(req.get('after') or (0, ''))
+            total = beyond_cursor = 0
+            sql = """SELECT faces.rowid,faces.id,key,vector,path,stamp,
                 (SELECT json_group_array(e.name) FROM face_exclusions e WHERE e.id=faces.id AND e.key=faces.key)
                 FROM faces JOIN items USING(id)
                 LEFT JOIN labels USING(id,key) WHERE feature='people' AND name IS NULL
                 AND NOT EXISTS (SELECT 1 FROM skipped_faces s WHERE s.id=faces.id AND s.key=faces.key)
-                AND (faces.id,faces.key)>(?,?) ORDER BY faces.id,faces.key"""
-            params = list(after)
+                ORDER BY faces.id,faces.key"""
+            params = []
             if not batch_review:
                 sql += ' LIMIT 24 OFFSET ?'
                 params.append(offset)
-            for iid,key,v,preview,path,stamp,excluded in db.execute(sql,params):
-                guess = ''
+            cursor = db.execute(sql,params)
+            threshold = .65 - .003 * float(req.get('fuzz',50))
+            chunk_size = max(1, min(256, 65536 // max(1, len(examples))))
+            while rows := cursor.fetchmany(chunk_size):
+                scores = None
                 if matrix is not None:
-                    scores = matrix @ np.frombuffer(v,'float32')
-                    if excluded != '[]':
-                        names = set(json.loads(excluded))
-                        scores[[i for i, example in enumerate(examples) if example[0] in names]] = -np.inf
-                    best = int(np.argmax(scores))
-                    if scores[best] >= .65 - .003 * float(req.get('fuzz',50)): guess = examples[best][0]
-                if batch_review and (guess != req['name'] or cat.locations.get(str(iid), '') is None):
-                    continue
-                if batch_review and len(output) == 48:
-                    return dict(catalog=cat.key,faces=output,more=True)
-                output.append(dict(id=iid,key=key,path=path,stamp=stamp,preview=base64.b64encode(preview).decode(),guess=guess))
+                    vectors = np.stack([np.frombuffer(r[3],'float32') for r in rows])
+                    scores = np.einsum('ik,jk->ij',vectors,matrix)
+                for index,(rowid,iid,key,_,path,stamp,excluded) in enumerate(rows):
+                    guess = ''
+                    if scores is not None:
+                        row_scores = scores[index]
+                        if excluded != '[]':
+                            names = set(json.loads(excluded))
+                            row_scores[[i for i, example in enumerate(examples) if example[0] in names]] = -np.inf
+                        best = int(np.argmax(row_scores))
+                        if row_scores[best] >= threshold: guess = examples[best][0]
+                    if batch_review:
+                        if guess != req['name'] or cat.locations.get(str(iid), '') is None:
+                            continue
+                        total += 1
+                        if (iid,key) <= after: continue
+                        beyond_cursor += 1
+                        if len(output) == 48 or req.get('countOnly'): continue
+                    preview, = db.execute('SELECT preview FROM faces WHERE rowid=?',(rowid,)).fetchone()
+                    output.append(dict(id=iid,key=key,path=path,stamp=stamp,preview=base64.b64encode(preview).decode(),guess=guess))
             if batch_review:
-                return dict(catalog=cat.key,faces=output,more=False)
+                return dict(catalog=cat.key,faces=output,more=beyond_cursor>48,total=total)
             return output
     finally: cat.conn.close()
