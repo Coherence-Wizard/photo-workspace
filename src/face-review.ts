@@ -69,6 +69,10 @@ export class FaceReview extends ItemView {
         const next = result.more ? actions.createEl('button', {text:'Next matches'}) : null;
         if (next) next.onclick = () => load([last.id,last.key]);
         const status = body.createDiv({attr:{role:'status'}});
+        const progress = body.createDiv('pw-face-progress');
+        progress.hidden = true;
+        const progressText = progress.createSpan({attr:{role:'status'}});
+        const bar = progress.createEl('progress', {attr:{'aria-label':'Face tagging progress'}});
         const grid = body.createDiv('pw-face-grid');
         const bottomApply = body.createDiv('pw-face-actions').createEl('button', {cls:'mod-cta'});
         const cards = new Map<Face, HTMLElement>();
@@ -160,11 +164,22 @@ export class FaceReview extends ItemView {
           const checks = grid.querySelectorAll('input');
           for (const check of checks) check.disabled = true;
           try {
-            status.setText('Saving selected faces…');
+            status.empty();
+            const update = (processed: number, batchSize: number, failed: number) => {
+              const text = (processed - failed) + ' of ' + batchSize + (batchSize === 1 ? ' face tagged' : ' faces tagged') +
+                (failed ? ' · ' + failed + ' failed' : '');
+              bar.max = batchSize;
+              bar.value = processed;
+              bar.setAttribute('aria-valuetext', text);
+              progressText.setText(text);
+              this.plugin.setFaceTagStatus(text);
+            };
+            update(0, selected.size, 0);
+            progress.hidden = false;
             const faces = [...selected].map(({id,key,path,stamp}) => ({id,key,path,stamp}));
             const reply = await this.plugin.bridge.run<{saved:number[];errors:{id:number;message:string}[]}>('advanced-apply-faces',
               {feature:'people',catalog:result.catalog,name,faces},
-              p => status.setText('Saving photos ' + p.processed + ' / ' + p.total));
+              p => update(p.processed, p.total, p.errors));
             let count = 0;
             for (const face of selected) {
               if (reply.saved.includes(face.id)) { selected.delete(face); boxes.delete(face); cards.get(face)?.remove(); count++; }
@@ -173,9 +188,11 @@ export class FaceReview extends ItemView {
             if (token === this.revision) showCount(total);
             const message = 'Tagged ' + count + (count === 1 ? ' face in ' : ' faces in ') + reply.saved.length + (reply.saved.length === 1 ? ' photo.' : ' photos.');
             status.setText(message);
-            if (!reply.errors.length) completed = message;
             for (const error of reply.errors) status.createDiv({text:basename(result.faces.find(f => f.id === error.id)!.path) + ' — ' + error.message});
             if (reply.saved.length && collection === this.plugin.connectionKey()) {
+              const refreshing = message + ' Updating photo library…';
+              progressText.setText(refreshing);
+              this.plugin.setFaceTagStatus(refreshing);
               this.plugin.catalog = await this.plugin.bridge.run('catalog');
               this.plugin.emit('tags'); this.plugin.emit('faces-confirmed');
               if (reply.errors.length && token === this.revision) {
@@ -184,8 +201,11 @@ export class FaceReview extends ItemView {
                 if (token === this.revision) showCount(total);
               }
             }
+            if (!reply.errors.length) completed = message;
           } catch (error) { showHelperProblem(status, error, section => this.plugin.openSettings(section)); }
           finally {
+            progress.hidden = true;
+            this.plugin.setFaceTagStatus('');
             this.applying = this.plugin.busy = false;
             for (const check of checks) check.disabled = false;
             sync();

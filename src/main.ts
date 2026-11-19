@@ -22,6 +22,7 @@ export default class PhotoWorkspace extends Plugin {
   cancelled = false;
   status = 'Choose a photo folder to begin';
   private saveChain = Promise.resolve();
+  private faceTagStatus?: HTMLElement;
 
   async onload(): Promise<void> {
     const stored = { ...await this.loadData() };
@@ -90,6 +91,15 @@ export default class PhotoWorkspace extends Plugin {
     this.events.addEventListener(type, listener); return () => this.events.removeEventListener(type, listener);
   }
   fail(error: unknown): void { this.status = error instanceof Error ? error.message : String(error); this.emit('status'); new Notice(this.status, 9000); }
+  setFaceTagStatus(text: string): void {
+    if (text) {
+      this.faceTagStatus ??= this.addStatusBarItem();
+      this.faceTagStatus.setText(text);
+      this.faceTagStatus.show();
+    } else {
+      this.faceTagStatus?.hide();
+    }
+  }
   async ensureView(type: string, side: 'left' | 'right' | 'center'): Promise<WorkspaceLeaf> {
     let leaf = this.app.workspace.getLeavesOfType(type)[0];
     if (!leaf) {

@@ -380,6 +380,7 @@ def apply_face_batch(db, cat, req):
         by_photo.setdefault(item['id'], []).append(item)
     saved, errors = [], []
     batch = uuid.uuid4().hex
+    processed = failed_faces = 0
     for iid, items in by_photo.items():
         try:
             with db:
@@ -389,7 +390,9 @@ def apply_face_batch(db, cat, req):
             saved.append(iid)
         except (ValueError, OSError, RuntimeError, sqlite3.Error) as error:
             errors.append(dict(id=iid,message=str(error)))
-        print('PW_PROGRESS '+json.dumps(dict(processed=len(saved)+len(errors),total=len(by_photo),errors=len(errors))),file=sys.stderr,flush=True)
+            failed_faces += len(items)
+        processed += len(items)
+        print('PW_PROGRESS '+json.dumps(dict(processed=processed,total=len(req['faces']),errors=failed_faces)),file=sys.stderr,flush=True)
     return dict(saved=saved,errors=errors)
 
 

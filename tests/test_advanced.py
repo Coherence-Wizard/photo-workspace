@@ -1,4 +1,6 @@
-from contextlib import closing
+import io
+import json
+from contextlib import closing, redirect_stderr
 import importlib.util
 import sqlite3
 import tempfile
@@ -248,7 +250,11 @@ class AdvancedTests(unittest.TestCase):
             paths[5].touch()
             changed = paths[5].read_bytes()
             subset = [f for f in faces if f['id'] != 4]
-            reply = run('advanced-apply-faces',name='Alex',faces=subset,catalog=page['catalog'])
+            with redirect_stderr(io.StringIO()) as events:
+                reply = run('advanced-apply-faces',name='Alex',faces=subset,catalog=page['catalog'])
+            progress = [json.loads(line.removeprefix('PW_PROGRESS ')) for line in events.getvalue().splitlines()
+                        if line.startswith('PW_PROGRESS ')]
+            self.assertEqual(progress, [dict(processed=2,total=3,errors=0), dict(processed=3,total=3,errors=1)])
             self.assertEqual(reply['saved'],[3])
             self.assertEqual([e['id'] for e in reply['errors']],[5])
             exif = bridge.exif(bridge.exiftool_path(''),['-s3','-XMP-digiKam:TagsList',str(paths[3])])
