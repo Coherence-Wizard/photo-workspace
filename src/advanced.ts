@@ -40,25 +40,35 @@ export function advancedSettings(el: HTMLElement, plugin: PhotoWorkspace): void 
       });
     });
     if (feature === 'people') {
-      new Setting(section).setName('Faces per approval batch')
-        .setDesc('Choose 1–500 faces per review grid. The default is 48. Changes apply when you open or advance a batch.')
-        .addText(field => {
-          const input = field.inputEl;
-          input.type = 'number'; input.min = '1'; input.max = '500'; input.step = '1';
-          input.required = true;
-          input.setAttribute('aria-label', 'Faces per approval batch');
-          input.value = String(plugin.settings.faceReviewBatchSize);
-          input.addEventListener('change', () => {
-            if (!input.validity.valid) {
-              new Notice('Enter a whole number from 1 to 500.');
-              input.value = String(plugin.settings.faceReviewBatchSize);
-              return;
-            }
-            plugin.settings.faceReviewBatchSize = input.valueAsNumber;
-            void plugin.save().catch(error => plugin.fail(error));
-          });
-        });
+      resultLimit('Faces per approval batch', 'faceReviewBatchSize', 500,
+        'Choose 1–500 faces per review grid. The default is 48. Changes apply when you open or advance a batch.');
     }
+    if (feature === 'semantic') {
+      resultLimit('Maximum semantic search results', 'semanticResultLimit', 10000,
+        'Choose 1–10,000 photos per search. The default is 500. Changes apply to your next search.');
+    }
+  }
+
+  function resultLimit(name: string, key: 'faceReviewBatchSize' | 'semanticResultLimit', max: number, description: string): void {
+    new Setting(section).setName(name).setDesc(description).addText(field => {
+      const input = field.inputEl;
+      input.type = 'number';
+      input.min = '1';
+      input.max = String(max);
+      input.step = '1';
+      input.required = true;
+      input.setAttribute('aria-label', name);
+      input.value = String(plugin.settings[key]);
+      input.addEventListener('change', () => {
+        if (!input.validity.valid) {
+          new Notice('Enter a whole number from 1 to ' + max.toLocaleString() + '.');
+          input.value = String(plugin.settings[key]);
+          return;
+        }
+        plugin.settings[key] = input.valueAsNumber;
+        void plugin.save().catch(error => plugin.fail(error));
+      });
+    });
   }
 }
 
@@ -241,14 +251,6 @@ class AnalysisView extends ItemView {
       this.register(() => clearTimeout(refreshTimer));
     }
     if (this.feature === 'semantic') {
-      new Setting(this.contentEl).setName('Maximum results').addDropdown(menu => {
-        for (const limit of [40, 100, 500, 1000, 5000, 10000]) menu.addOption(String(limit), limit.toLocaleString());
-        menu.setValue(String(this.plugin.settings.semanticResultLimit)).onChange(value => {
-          this.plugin.settings.semanticResultLimit = Number(value);
-          void this.plugin.save().catch(error => this.plugin.fail(error));
-          if (this.query) void this.show();
-        });
-      });
       new Setting(this.contentEl).addText(t => {
         t.setPlaceholder('Search photos, e.g. rusty door').onChange(v => this.query = v.trim());
         t.inputEl.addEventListener('keydown', e => { if (e.key === 'Enter') void this.show(); });
