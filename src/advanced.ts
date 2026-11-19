@@ -1,3 +1,4 @@
+import { HelperProblem, showHelperProblem } from './helper-help';
 import { ItemView, Notice, Setting, WorkspaceLeaf } from 'obsidian';
 import { FaceReview, faceReviewType } from './face-review';
 import { basename } from 'node:path';
@@ -16,7 +17,7 @@ const descriptions = {
 const installations = new WeakSet<PhotoWorkspace>();
 
 export function advancedSettings(el: HTMLElement, plugin: PhotoWorkspace): void {
-  const section = el.createEl('details');
+  const section = el.createEl('details', {cls:'pw-advanced-settings'});
   section.createEl('summary', { text: 'Advanced' });
   section.createEl('p', { text: 'Set up the tools you want, then open them from the command palette. Setup downloads packages from PyPI and models from Hugging Face into this vault’s plugin folder. Searches and photo scans run locally.' });
   for (const feature of features) {
@@ -30,12 +31,12 @@ export function advancedSettings(el: HTMLElement, plugin: PhotoWorkspace): void 
           await plugin.bridge.run('advanced-install', { feature });
           status.setText('Ready. Open ' + titles[feature] + ' from the command palette.');
           button.setButtonText('Repair');
-        } catch (e) { status.setText(String(e) + ' If no compatible package is available, install Python 3.12 and retry.'); }
+        } catch (e) { showHelperProblem(status, e, section => plugin.openSettings(section)); }
         finally { installations.delete(plugin); button.setDisabled(false); }
       });
       section.addEventListener('toggle', async () => {
         if (!section.open || installations.has(plugin)) return;
-        try { if (await plugin.bridge.run('advanced-status', { feature })) { status.setText('Ready'); button.setButtonText('Repair'); } } catch (e) { status.setText(String(e)); }
+        try { if (await plugin.bridge.run('advanced-status', { feature })) { status.setText('Ready'); button.setButtonText('Repair'); } } catch (e) { showHelperProblem(status, e, section => plugin.openSettings(section)); }
       });
     });
     if (feature === 'people') {
@@ -189,9 +190,11 @@ class AnalysisView extends ItemView {
     this.contentEl.empty();
     this.contentEl.createEl('h3', { text: this.getDisplayText() });
     this.status = this.contentEl.createEl('p', { attr: { role: 'status' } });
-    if (!await this.plugin.bridge.run('advanced-status', { feature: this.feature }).catch(() => false)) {
-      this.status.setText('Set up this tool under Coherence Photo settings → Advanced. Then reopen this tab.');
-      new Setting(this.contentEl).addButton(b => b.setButtonText('Check setup').onClick(() => this.onOpen()));
+    try {
+      const ready = await this.plugin.bridge.run('advanced-status', {feature:this.feature});
+      if (!ready) throw new HelperProblem('To start using ' + this.getDisplayText() + ', open setup instructions and choose Set up beside its name. When it says Ready, come back and try again.', 'advanced');
+    } catch (error) {
+      this.showProblem(error, () => this.onOpen());
       return;
     }
     if (this.feature === 'duplicates') {
@@ -217,7 +220,7 @@ class AnalysisView extends ItemView {
         const r = await this.plugin.bridge.run<{processed:number; reused:number; errors:number}>('advanced-scan', { feature: this.feature, mode: this.duplicateMode }, p => this.status.setText('Scanned ' + p.processed + ' of ' + p.total), controller.signal);
         this.offset = 0; await this.show();
         this.status.setText('Scanned ' + r.processed + ' · reused ' + r.reused + ' · skipped ' + r.errors);
-      } catch (e) { this.status.setText(controller.signal.aborted ? 'Paused. Scan again to resume.' : String(e)); }
+      } catch (e) { if (controller.signal.aborted) this.status.setText('Paused. Scan again to resume.'); else this.showProblem(e, () => b.buttonEl.click()); }
       finally { this.controller = undefined; b.setDisabled(false); }
     })).addButton(b => b.setButtonText('Pause').onClick(() => this.controller?.abort()));
     if (this.feature === 'people') new Setting(this.contentEl).setName('Match fuzziness').setDesc('Higher values suggest looser matches. Confirm a name to teach it.').addSlider(s => s.setLimits(0,100,1).setValue(this.fuzz).setDynamicTooltip().onChange(v => { this.fuzz = v; })).addButton(b => b.setButtonText('Update suggestions').onClick(() => this.show()));
@@ -246,6 +249,9 @@ class AnalysisView extends ItemView {
     }
     this.results = this.contentEl.createDiv('pw-analysis-results');
     await this.show();
+  }
+  private showProblem(error: unknown, retry?: () => void) {
+    showHelperProblem(this.status, error, section => this.plugin.openSettings(section), retry);
   }
   private openPhoto(hit: Hit, collection: string) {
     if (collection !== this.plugin.connectionKey()) return;
@@ -308,7 +314,7 @@ class AnalysisView extends ItemView {
         if (focusIndex >= 0) inputs[Math.min(focusIndex, inputs.length - 1)]?.focus({preventScroll: true});
         this.contentEl.scrollTop = scroll;
       }
-    } catch (e) { if (rev === this.revision) this.status.setText(String(e)); }
+    } catch (e) { if (rev === this.revision) this.showProblem(e, () => this.show(keepPlace)); }
   }
   private faceCard(row: Hit, collection: string, drafts: Map<string, string>) {
     const card = this.results.createDiv('pw-analysis-card');
@@ -332,7 +338,7 @@ class AnalysisView extends ItemView {
           this.plugin.catalog = await this.plugin.bridge.run('catalog');
           this.plugin.emit('tags');
         }
-      } catch (e) { this.status.setText(String(e)); }
+      } catch (e) { this.showProblem(e); }
       finally { this.plugin.busy = false; skip.disabled = confirm.disabled = false; }
     };
     confirm.onclick = () => review('advanced-name');

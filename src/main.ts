@@ -1,3 +1,4 @@
+import type { HelpSection } from './helper-help';
 import { registerAdvanced, advancedSettings } from './advanced';
 import { Plugin, PluginSettingTab, Setting, Modal, Notice, FileSystemAdapter, WorkspaceLeaf, TFile, normalizePath, AbstractInputSuggest } from 'obsidian';
 import { join, dirname, basename, extname } from 'node:path';
@@ -29,7 +30,7 @@ export default class PhotoWorkspace extends Plugin {
     this.settings = { ...structuredClone(DEFAULT_SETTINGS), ...stored };
     const adapter = this.app.vault.adapter;
     if (!(adapter instanceof FileSystemAdapter)) { new Notice('Coherence Photo requires desktop filesystem access.'); return; }
-    this.bridge = new Bridge(() => this.settings, join(adapter.getBasePath(), this.app.vault.configDir, 'plugins', this.manifest.id, 'local-data'));
+    this.bridge = new Bridge(() => this.settings, join(adapter.getBasePath(), this.app.vault.configDir, 'plugins', this.manifest.id, 'local-data'), adapter.getBasePath());
     this.registerView(VIEW_TYPES.tags, leaf => new TagsView(leaf, this));
     this.registerView(VIEW_TYPES.filters, leaf => new FiltersView(leaf, this));
     this.registerView(VIEW_TYPES.browser, leaf => new BrowserView(leaf, this));
@@ -114,7 +115,7 @@ export default class PhotoWorkspace extends Plugin {
   }
   hasConnection(): boolean { return !!this.settings.photoFolder; }
   connectionKey(settings = this.settings): string { return JSON.stringify([settings.photoFolder]); }
-  openSettings(): void { new ConnectionModal(this).open(); }
+  openSettings(section?: HelpSection): void { new ConnectionModal(this, section).open(); }
   async refresh(): Promise<void> {
     if (this.busy || this.scanning) return;
     this.scanning = true; this.scanResult = null;
@@ -377,8 +378,13 @@ class MessageModal extends Modal {
   onOpen(): void { this.titleEl.setText(this.heading); this.contentEl.createEl('pre', { cls: 'pw-message', text: this.message }); }
 }
 class ConnectionModal extends Modal {
-  constructor(private plugin: PhotoWorkspace) { super(plugin.app); }
-  onOpen(): void { this.titleEl.setText('Coherence Photo connection'); this.modalEl.addClass('pw-connection-modal'); renderSettings(this.contentEl, this.plugin); }
+  constructor(private plugin: PhotoWorkspace, private section?: HelpSection) { super(plugin.app); }
+  onOpen(): void { this.titleEl.setText('Coherence Photo connection'); this.modalEl.addClass('pw-connection-modal'); renderSettings(this.contentEl, this.plugin);
+    if (this.section) {
+      const details = this.contentEl.querySelector<HTMLDetailsElement>(this.section === 'advanced' ? '.pw-advanced-settings' : '.pw-setup-help');
+      if (details) { details.open = true; details.scrollIntoView({block:'start'}); }
+    }
+  }
 }
 class PhotoSettings extends PluginSettingTab {
   constructor(private plugin: PhotoWorkspace) { super(plugin.app, plugin); }
@@ -436,5 +442,5 @@ function setupHelp(el: HTMLElement, plugin: PhotoWorkspace): void {
   help.createEl('p', { text: 'Select “Use this vault” or paste a folder path, then click Scan photos. Your existing files and folders stay where they are; no separate photo application or database is needed.' });
   help.createEl('p', { text: '4. Click Check helpers below. If both are found, connect or scan your photos. Enable Metadata writing when you are ready to assign tags and ratings. Embedded writing supports JPEG, PNG, TIFF, and WebP; other formats report an error and never silently create sidecars. Image editing exports a separate PNG copy.' });
   const status = help.createEl('p', { cls: 'pw-hint' });
-  new Setting(help).setName('Check installed helpers').addButton(b => b.setButtonText('Check helpers').onClick(async () => { b.setDisabled(true); status.setText('Checking…'); try { const result = await plugin.bridge.run<Record<string, string>>('diagnostics'); status.setText(`Python ${result.python} found. ${result.exiftoolVersion ? 'ExifTool ' + result.exiftoolVersion + ' found.' : result.exiftoolError + ' Complete step 2, then try again.'}`); } catch (error) { status.setText(String(error) + ' Complete step 1, restart Obsidian, then try again.'); } finally { b.setDisabled(false); } }));
+  new Setting(help).setName('Check installed helpers').addButton(b => b.setButtonText('Check helpers').onClick(async () => { b.setDisabled(true); status.setText('Checking…'); try { const result = await plugin.bridge.run<Record<string, string>>('diagnostics'); status.setText(`Python ${result.python} found. ${result.exiftoolVersion ? 'ExifTool ' + result.exiftoolVersion + ' found.' : result.exiftoolError + ' Complete step 2, then try again.'}`); } catch (error) { status.setText(error instanceof Error ? error.message : String(error)); } finally { b.setDisabled(false); } }));
 }

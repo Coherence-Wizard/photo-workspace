@@ -147,3 +147,5 @@
 .pw-face-grid span { overflow-wrap: anywhere; font-size: var(--font-ui-small); }
 
 .pw-face-count { color: var(--text-muted); font-size: var(--font-ui-small); font-variant-numeric: tabular-nums; }
+
+.pw-helper-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }

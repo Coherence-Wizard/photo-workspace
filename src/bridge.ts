@@ -1,8 +1,9 @@
 import { spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, writeFile, rename } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join, parse } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { HelperProblem } from './helper-help';
 import baseSource from './bridge.py';
 import advancedSource from './advanced.py';
 const bridgeSource = baseSource.replace("if __name__ == '__main__':", () => advancedSource + "\nif __name__ == '__main__':");
@@ -12,27 +13,50 @@ export class Bridge {
   private children = new Set<ChildProcessWithoutNullStreams>();
   private python = '';
   private helper: Promise<string> | null = null;
-  constructor(private settings: () => Settings, readonly dataDir: string) {}
+  constructor(private settings: () => Settings, readonly dataDir: string, private vaultDir: string) {}
 
   async run<T>(action: string, payload: Record<string, unknown> = {}, progress?: (value: { processed: number; total: number; errors: number }) => void, signal?: AbortSignal): Promise<T> {
     const configured = this.settings().pythonPath;
-    const helper = await (this.helper ??= this.prepareHelper());
+    this.checkVault();
+    let helper: string;
+    try {
+      helper = await (this.helper ??= this.prepareHelper());
+      if (!existsSync(helper)) helper = await (this.helper = this.prepareHelper());
+    } catch (error) {
+      this.helper = null;
+      this.checkVault();
+      throw error;
+    }
     const advancedPython = join(this.dataDir, 'advanced', 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
-    const candidates = action.startsWith('advanced-') && !['advanced-install','advanced-status'].includes(action) ? [advancedPython] : configured ? [configured] : this.python ? [this.python] : process.platform === 'win32'
-      ? ['python', 'python3'] : ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', 'python3'];
-    let last: Error = new Error('Python 3 was not found. Install Python 3.10 or newer and set its path in Coherence Photo settings.');
+    const advanced = action.startsWith('advanced-') && !['advanced-install','advanced-status'].includes(action);
+    const defaults = process.platform === 'win32' ? ['python', 'python3'] : ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', 'python3'];
+    const candidates = advanced ? [advancedPython] : configured ? [configured] : [...new Set([this.python, ...defaults].filter(Boolean))];
     for (const command of candidates) {
-      if (command.startsWith('/') && !existsSync(command)) continue;
       try {
         const result = await this.execute<T>(command, helper, { action, settings: this.settings(), dataDir: this.dataDir, ...payload }, progress, signal);
         if (command !== advancedPython) this.python = command;
         return result;
       } catch (error) {
-        last = error as Error;
-        if ((last as NodeJS.ErrnoException).code !== 'ENOENT') throw last;
+        this.checkVault();
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }
-    throw new Error(`Python 3 could not be started. Choose Python 3.10 or newer in settings. ${last.message}`);
+    if (advanced) {
+      const tool = ({people:'People recognition',semantic:'Semantic search',duplicates:'Duplicate wizard'} as Record<string,string>)[String(payload.feature)] || 'this tool';
+      throw new HelperProblem('The helper for ' + tool + ' is unavailable. Open setup instructions, then choose Repair (or Set up) next to ' + tool + '. When it says Ready, try again.', 'advanced');
+    }
+    if (configured) throw new HelperProblem('Obsidian could not find Python at the saved location. Open setup instructions, clear the Python executable field to use automatic detection, then click Check helpers.', 'setup');
+    throw new HelperProblem('Obsidian could not find Python. Open setup instructions, follow “1. Install Python,” then restart Obsidian and click Check helpers.', 'setup');
+  }
+
+  private checkVault(): void {
+    if (existsSync(this.vaultDir)) return;
+    const drive = process.platform === 'darwin' ? this.vaultDir.match(/^\/Volumes\/([^/]+)/)?.[1]
+      : process.platform === 'win32' ? parse(this.vaultDir).root : undefined;
+    const manager = process.platform === 'darwin' ? 'Finder' : process.platform === 'win32' ? 'File Explorer' : 'your file manager';
+    const next = drive ? 'Connect or unlock “' + drive + '”, then open the vault folder in ' + manager
+      : 'Open the vault folder in ' + manager + '. If it is on another drive, connect and unlock that drive';
+    throw new HelperProblem('Obsidian can’t reach the vault “' + basename(this.vaultDir) + '”. ' + next + ' and try again.');
   }
 
   private async prepareHelper(): Promise<string> {

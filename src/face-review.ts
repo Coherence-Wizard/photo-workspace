@@ -1,3 +1,4 @@
+import { showHelperProblem } from './helper-help';
 import { ItemView, Notice, Setting, WorkspaceLeaf } from 'obsidian';
 import { basename } from 'node:path';
 import type PhotoWorkspace from './main';
@@ -29,7 +30,7 @@ export class FaceReview extends ItemView {
     try {
       names = await this.plugin.bridge.run<string[]>('advanced-person-names', {feature:'people'});
     } catch (error) {
-      if (revision === this.revision) body.setText(String(error) + ' Reopen Review face matches to retry.');
+      if (revision === this.revision) showHelperProblem(body, error, section => this.plugin.openSettings(section), () => this.openReview(fuzz));
       return;
     }
     if (revision !== this.revision || collection !== this.plugin.connectionKey()) return;
@@ -103,7 +104,7 @@ export class FaceReview extends ItemView {
             } catch (error) {
               check.checked = excluded;
               if (excluded) selected.add(face); else selected.delete(face);
-              status.setText(String(error));
+              showHelperProblem(status, error, section => this.plugin.openSettings(section));
             } finally { pending--; check.disabled = false; sync(); }
           };
         }
@@ -143,7 +144,7 @@ export class FaceReview extends ItemView {
                 if (token === this.revision) showCount(total);
               }
             }
-          } catch (error) { status.setText(String(error)); }
+          } catch (error) { showHelperProblem(status, error, section => this.plugin.openSettings(section)); }
           finally {
             this.applying = this.plugin.busy = false;
             for (const check of checks) check.disabled = false;
@@ -154,7 +155,7 @@ export class FaceReview extends ItemView {
           }
         };
         topApply.onclick = bottomApply.onclick = submit;
-      } catch (error) { if (token === this.revision) { countLabel.empty(); body.setText(String(error)); } }
+      } catch (error) { if (token === this.revision) { countLabel.empty(); showHelperProblem(body, error, section => this.plugin.openSettings(section), () => load(after, summary)); } }
     };
     await load();
   }
