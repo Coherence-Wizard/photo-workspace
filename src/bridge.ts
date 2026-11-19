@@ -64,7 +64,13 @@ export class Bridge {
       child.stderr.on('data', (chunk: Buffer) => {
         const text = chunk.toString('utf8'); err = (err + text).slice(-8000); progressBuffer += text;
         const lines = progressBuffer.split('\n'); progressBuffer = lines.pop() ?? '';
-        for (const line of lines) if (line.startsWith('PW_PROGRESS ')) { try { progress?.(JSON.parse(line.slice(12))); } catch { /* Non-progress diagnostics remain available in err. */ } }
+        for (const line of lines) if (line.startsWith('PW_PROGRESS ')) {
+          try {
+            const update = JSON.parse(line.slice(12));
+            if (request.action === 'advanced-apply-faces' && !settled) timer.refresh();
+            progress?.(update);
+          } catch { /* Non-progress diagnostics remain available in err. */ }
+        }
       });
       child.on('error', finish);
       child.on('close', code => {

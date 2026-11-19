@@ -242,3 +242,13 @@ class AdvancedTests(unittest.TestCase):
             self.assertEqual(run('advanced-face-matches',name='Blair')['total'],0)
             exclude('Alex',True)
             self.assertEqual(run('advanced-face-matches',name='Alex',countOnly=True)['total'],51)
+
+            for size, expected in [(1, 1), (13, 13), (51, 51), (500, 51), (0, 48)]:
+                req['settings']['faceReviewBatchSize'] = size
+                page = run('advanced-face-matches',name='Alex')
+                self.assertEqual((page['total'],len(page['faces']),page['more']), (51,expected,expected<51))
+                if expected < 51:
+                    last = page['faces'][-1]
+                    more = run('advanced-face-matches',name='Alex',after=[last['id'],last['key']])
+                    self.assertEqual(len(more['faces']), min(expected,51-expected))
+                    self.assertNotIn(last['key'],[f['key'] for f in more['faces'] if f['id']==last['id']])

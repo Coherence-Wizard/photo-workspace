@@ -38,6 +38,26 @@ export function advancedSettings(el: HTMLElement, plugin: PhotoWorkspace): void 
         try { if (await plugin.bridge.run('advanced-status', { feature })) { status.setText('Ready'); button.setButtonText('Repair'); } } catch (e) { status.setText(String(e)); }
       });
     });
+    if (feature === 'people') {
+      new Setting(section).setName('Faces per approval batch')
+        .setDesc('Choose 1–500 faces per review grid. The default is 48. Changes apply when you open or advance a batch.')
+        .addText(field => {
+          const input = field.inputEl;
+          input.type = 'number'; input.min = '1'; input.max = '500'; input.step = '1';
+          input.required = true;
+          input.setAttribute('aria-label', 'Faces per approval batch');
+          input.value = String(plugin.settings.faceReviewBatchSize);
+          input.addEventListener('change', () => {
+            if (!input.validity.valid) {
+              new Notice('Enter a whole number from 1 to 500.');
+              input.value = String(plugin.settings.faceReviewBatchSize);
+              return;
+            }
+            plugin.settings.faceReviewBatchSize = input.valueAsNumber;
+            void plugin.save().catch(error => plugin.fail(error));
+          });
+        });
+    }
   }
 }
 

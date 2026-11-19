@@ -490,6 +490,9 @@ def advanced_request(req):
             examples = list(db.execute('SELECT DISTINCT name,key,vector FROM labels JOIN faces USING(id,key)'))
             matrix = np.stack([np.frombuffer(e[2],'float32') for e in examples]) if examples else None
             batch_review = action == 'advanced-face-matches'
+            batch_size = req['settings'].get('faceReviewBatchSize', 48)
+            if type(batch_size) is not int or not 1 <= batch_size <= 500:
+                batch_size = 48
             output = []
             after = tuple(req.get('after') or (0, ''))
             total = beyond_cursor = 0
@@ -526,10 +529,10 @@ def advanced_request(req):
                         total += 1
                         if (iid,key) <= after: continue
                         beyond_cursor += 1
-                        if len(output) == 48 or req.get('countOnly'): continue
+                        if len(output) == batch_size or req.get('countOnly'): continue
                     preview, = db.execute('SELECT preview FROM faces WHERE rowid=?',(rowid,)).fetchone()
                     output.append(dict(id=iid,key=key,path=path,stamp=stamp,preview=base64.b64encode(preview).decode(),guess=guess))
             if batch_review:
-                return dict(catalog=cat.key,faces=output,more=beyond_cursor>48,total=total)
+                return dict(catalog=cat.key,faces=output,more=beyond_cursor>batch_size,total=total)
             return output
     finally: cat.conn.close()
