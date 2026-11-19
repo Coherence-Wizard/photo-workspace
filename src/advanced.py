@@ -470,14 +470,15 @@ def advanced_request(req):
                 if req['catalog'] != cat.key:
                     raise ValueError('Collection changed. Reopen the review.')
                 db.execute('BEGIN IMMEDIATE')
-                iid, key, name = req['id'], req['key'], req['name']
-                face = db.execute("SELECT path FROM faces JOIN items USING(id) WHERE feature='people' AND id=? AND key=?", (iid,key)).fetchone()
-                if not face or face[0] != req['path']:
-                    raise ValueError('Face changed. Reopen the review.')
-                if req['excluded']:
-                    db.execute('INSERT OR IGNORE INTO face_exclusions VALUES (?,?,?)',(iid,key,name))
-                else:
-                    db.execute('DELETE FROM face_exclusions WHERE id=? AND key=? AND name=?',(iid,key,name))
+                for item in req.get('faces', [req]):
+                    iid, key = item['id'], item['key']
+                    face = db.execute("SELECT path FROM faces JOIN items USING(id) WHERE feature='people' AND id=? AND key=?", (iid,key)).fetchone()
+                    if not face or face[0] != item['path']:
+                        raise ValueError('Face changed. Reopen the review.')
+                    if req['excluded']:
+                        db.execute('INSERT OR IGNORE INTO face_exclusions VALUES (?,?,?)',(iid,key,req['name']))
+                    else:
+                        db.execute('DELETE FROM face_exclusions WHERE id=? AND key=? AND name=?',(iid,key,req['name']))
                 return True
             if action == 'advanced-apply-faces':
                 return apply_face_batch(db,cat,req)

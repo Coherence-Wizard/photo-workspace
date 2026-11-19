@@ -233,6 +233,16 @@ class AdvancedTests(unittest.TestCase):
             faces = page['faces']
             self.assertEqual([(f['id'],f['key']) for f in faces],[(3,'a'),(3,'b'),(4,'a'),(5,'a')])
             self.assertEqual(run('advanced-face-matches',name='Blair')['faces'],[])
+            # Range changes include distinct faces in one photo and roll back together on a stale endpoint.
+            def range_change(items, excluded):
+                return run('advanced-face-exclusion', name='Alex', faces=items, excluded=excluded, catalog=page['catalog'])
+            with self.assertRaisesRegex(ValueError, 'Face changed'):
+                range_change([faces[0], dict(faces[1], path='moved')], True)
+            self.assertEqual(run('advanced-face-matches', name='Alex')['total'], 4)
+            range_change(faces[:3], True)
+            self.assertEqual(run('advanced-face-matches', name='Alex')['total'], 1)
+            range_change(faces[:3], False)
+            self.assertEqual(run('advanced-face-matches', name='Alex')['total'], 4)
             # File 3 has two selected faces; file 4 stays unchecked; file 5 changes on disk.
             original = paths[4].read_bytes()
             paths[5].touch()

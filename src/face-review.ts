@@ -63,6 +63,7 @@ export class FaceReview extends ItemView {
         const name = person;
         const selected = new Set(result.faces);
         const last = result.faces[result.faces.length - 1];
+        body.createEl('small', {text:'Click a face, then Shift-click another to check or uncheck the whole range.'});
         const actions = body.createDiv('pw-face-actions');
         const topApply = actions.createEl('button', {cls:'mod-cta'});
         const next = result.more ? actions.createEl('button', {text:'Next matches'}) : null;
@@ -71,9 +72,12 @@ export class FaceReview extends ItemView {
         const grid = body.createDiv('pw-face-grid');
         const bottomApply = body.createDiv('pw-face-actions').createEl('button', {cls:'mod-cta'});
         const cards = new Map<Face, HTMLElement>();
-        let pending = 0;
+        const boxes = new Map<Face, HTMLInputElement>();
+        const saved = new Set(result.faces);
+        let anchor: Face | undefined;
+        let pending = false;
         const sync = () => {
-          const locked = this.applying || pending > 0;
+          const locked = this.applying || pending;
           const text = selected.size ? 'Tag ' + selected.size + (selected.size === 1 ? ' face' : ' faces') + ' as ' + name : 'Continue without tagging';
           for (const button of [topApply, bottomApply]) {
             button.setText(text);
@@ -82,6 +86,40 @@ export class FaceReview extends ItemView {
           if (next) next.disabled = locked;
           chooser.controlEl.querySelector('select')!.disabled = locked;
         };
+        const setChecked = (face: Face, checked: boolean) => {
+          if (checked) selected.add(face); else selected.delete(face);
+          boxes.get(face)!.checked = checked;
+        };
+        const saveSelection = async () => {
+          if (pending) return;
+          pending = true; sync();
+          try {
+            // Clicks can continue during a save. Only send the changes still needed after each write.
+            while (true) {
+              const changes = [...boxes.keys()].filter(face => selected.has(face) !== saved.has(face));
+              if (!changes.length) break;
+              const checked = selected.has(changes[0]);
+              const group = changes.filter(face => selected.has(face) === checked);
+              try {
+                if (collection !== this.plugin.connectionKey()) throw new Error('Collection changed. Reopen the review.');
+                await this.plugin.bridge.run('advanced-face-exclusion', {
+                  feature:'people', catalog:result.catalog, name, excluded:!checked,
+                  faces:group.map(({id,key,path}) => ({id,key,path}))
+                });
+              } catch (error) {
+                for (const face of group) setChecked(face, saved.has(face));
+                showHelperProblem(status, error, section => this.plugin.openSettings(section));
+                continue;
+              }
+              for (const face of group) {
+                if (checked) saved.add(face); else saved.delete(face);
+              }
+              total += checked ? group.length : -group.length;
+              if (token === this.revision) showCount(total);
+              this.plugin.emit('face-exclusions-changed');
+            }
+          } finally { pending = false; sync(); }
+        };
         for (const face of result.faces) {
           const card = grid.createEl('label',{attr:{title:face.path}});
           cards.set(face,card);
@@ -89,23 +127,25 @@ export class FaceReview extends ItemView {
           const check = card.createEl('input',{type:'checkbox'});
           check.checked = true;
           card.createSpan({text:basename(face.path)});
-          check.onchange = async () => {
-            const excluded = !check.checked;
-            if (excluded) selected.delete(face); else selected.add(face);
-            pending++; check.disabled = true; sync();
-            try {
-              if (collection !== this.plugin.connectionKey()) throw new Error('Collection changed. Reopen the review.');
-              await this.plugin.bridge.run('advanced-face-exclusion', {
-                feature:'people',catalog:result.catalog,name,id:face.id,key:face.key,path:face.path,excluded
-              });
-              total += excluded ? -1 : 1;
-              if (token === this.revision) showCount(total);
-              this.plugin.emit('face-exclusions-changed');
-            } catch (error) {
-              check.checked = excluded;
-              if (excluded) selected.add(face); else selected.delete(face);
-              showHelperProblem(status, error, section => this.plugin.openSettings(section));
-            } finally { pending--; check.disabled = false; sync(); }
+          boxes.set(face, check);
+          let labelShift = false;
+          card.onclick = event => {
+            // A click on a photo or filename activates its checkbox through the label.
+            if (event.target !== check) { labelShift = event.shiftKey; return; }
+            const extend = event.shiftKey || labelShift;
+            labelShift = false;
+            if (extend && anchor && boxes.has(anchor)) {
+              const start = result.faces.indexOf(anchor), end = result.faces.indexOf(face);
+              const checked = selected.has(anchor);
+              for (const item of result.faces.slice(Math.min(start,end), Math.max(start,end) + 1)) {
+                if (boxes.has(item)) setChecked(item, checked);
+              }
+            } else {
+              anchor = face;
+              setChecked(face, check.checked);
+            }
+            sync();
+            void saveSelection();
           };
         }
         sync();
@@ -127,7 +167,7 @@ export class FaceReview extends ItemView {
               p => status.setText('Saving photos ' + p.processed + ' / ' + p.total));
             let count = 0;
             for (const face of selected) {
-              if (reply.saved.includes(face.id)) { selected.delete(face); cards.get(face)?.remove(); count++; }
+              if (reply.saved.includes(face.id)) { selected.delete(face); boxes.delete(face); cards.get(face)?.remove(); count++; }
             }
             total -= count;
             if (token === this.revision) showCount(total);
