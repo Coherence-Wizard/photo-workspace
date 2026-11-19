@@ -452,9 +452,8 @@ class Catalog:
             def same_photo(iid, name, root_id, relative):
                 return self.path(dict(id=iid, name=name, rootId=root_id, relativePath=relative)) == paths.get(iid)
             self.conn.create_function('semantic_match', 4, same_photo)
-            slots = ','.join('?' for _ in ranks) or 'NULL'
-            conditions.append(f'id IN ({slots}) AND semantic_match(id,name,rootId,relativePath)')
-            params.extend(ranks)
+            conditions.append('id IN (SELECT value FROM json_each(?)) AND semantic_match(id,name,rootId,relativePath)')
+            params.append(json.dumps(list(ranks)))
             sorts['relevance'] = 'semantic_rank(id)'
         sort = sorts.get(filters.get('sort') or ('relevance' if semantic is not None else 'date'), 'date')
         direction = 'ASC' if filters.get('ascending') else 'DESC'

@@ -240,10 +240,20 @@ class AnalysisView extends ItemView {
       }));
       this.register(() => clearTimeout(refreshTimer));
     }
-    if (this.feature === 'semantic') new Setting(this.contentEl).addText(t => {
-      t.setPlaceholder('Search photos, e.g. rusty door').onChange(v => this.query = v.trim());
-      t.inputEl.addEventListener('keydown', e => { if (e.key === 'Enter') void this.show(); });
-    }).addButton(b => b.setButtonText('Search').onClick(() => this.show()));
+    if (this.feature === 'semantic') {
+      new Setting(this.contentEl).setName('Maximum results').addDropdown(menu => {
+        for (const limit of [40, 100, 500, 1000, 5000, 10000]) menu.addOption(String(limit), limit.toLocaleString());
+        menu.setValue(String(this.plugin.settings.semanticResultLimit)).onChange(value => {
+          this.plugin.settings.semanticResultLimit = Number(value);
+          void this.plugin.save().catch(error => this.plugin.fail(error));
+          if (this.query) void this.show();
+        });
+      });
+      new Setting(this.contentEl).addText(t => {
+        t.setPlaceholder('Search photos, e.g. rusty door').onChange(v => this.query = v.trim());
+        t.inputEl.addEventListener('keydown', e => { if (e.key === 'Enter') void this.show(); });
+      }).addButton(b => b.setButtonText('Search').onClick(() => this.show()));
+    }
     if (this.feature === 'duplicates') {
       this.register(this.plugin.subscribe('duplicate-removed', () => { void this.show(); }));
     }
@@ -282,7 +292,7 @@ class AnalysisView extends ItemView {
         browser.filters = {semantic: {query, hits, catalog: this.plugin.catalog.key}};
         this.plugin.emit('filters');
         await browser.reload();
-        if (rev === this.revision) this.status.setText(browser.photos.length + ' results in the photo grid.');
+        if (rev === this.revision) this.status.setText(hits.length.toLocaleString() + ' ranked ' + (hits.length === 1 ? 'match' : 'matches') + '. Closest matches first.');
         return;
       }
       if (!rows.length && this.feature === 'people' && this.offset && keepPlace) {

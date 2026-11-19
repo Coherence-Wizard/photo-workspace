@@ -460,7 +460,10 @@ def advanced_request(req):
                 query = clip_text(root,req['query'])
                 import heapq
                 scores = ((float(np.frombuffer(v,'float32') @ query),i,p) for i,p,v in db.execute("SELECT id,path,value FROM items WHERE feature='semantic'"))
-                return [dict(id=i,path=p,score=s) for s,i,p in heapq.nlargest(40,scores)]
+                limit = req['settings'].get('semanticResultLimit', 500)
+                if type(limit) is not int or not 1 <= limit <= 10000:
+                    raise ValueError('Choose a result limit between 1 and 10,000.')
+                return [dict(id=i,path=p,score=s) for s,i,p in heapq.nlargest(limit,scores)]
             if action == 'advanced-person-names':
                 return [name for name, in db.execute('SELECT DISTINCT name FROM labels JOIN faces USING(id,key) ORDER BY name COLLATE NOCASE')]
             if action == 'advanced-face-exclusion':

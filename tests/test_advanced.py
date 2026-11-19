@@ -3,6 +3,7 @@ import importlib.util
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from fixture import fixture
 
@@ -146,6 +147,42 @@ class AdvancedTests(unittest.TestCase):
             self.assertTrue(bridge.dispatch(skip))
             self.assertEqual([(r['id'],r['key']) for r in results()],[(1,'a'),(1,'b'),(2,'b')])
             self.assertEqual(before, Path(path).read_bytes())
+
+    def test_semantic_result_limit_preserves_closest_first_across_grid_pages(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('Optional semantic dependencies unavailable')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = fixture(root, count=0)
+            req = dict(action='advanced-results', feature='semantic', query='test', settings=settings,
+                       dataDir=str(root/'plugin-data'))
+            marker = Path(req['dataDir'])/'advanced/semantic.ready'
+            marker.parent.mkdir()
+            marker.touch()
+            photos = [(i, f'{i}.png') for i in range(1, 1101)]
+            with closing(sqlite3.connect(settings['databasePath'])) as index, index:
+                index.executemany('INSERT INTO Images VALUES (?,1,?,1,1,123)', photos)
+            cat = bridge.Catalog(bridge.folder_request(req))
+            with closing(cat.conn), patch.object(bridge, 'clip_text', return_value=bridge.unit_vector([1, 0])):
+                self.assertEqual(bridge.dispatch(req), [])
+                with closing(sqlite3.connect(cat.data/'analysis-v1.sqlite')) as db, db:
+                    db.executemany('INSERT INTO items VALUES(?,?,?,?,?,?)', (
+                        ('semantic', i, str((root/'Collection'/name).resolve()), 'stamp',
+                         bridge.unit_vector([i, 1000]).tobytes(), 'test') for i, name in photos))
+                for limit in (None, 100, 1000, 10000):
+                    if limit:
+                        settings['semanticResultLimit'] = limit
+                    hits = bridge.dispatch(req)
+                    count = min(limit or 500, len(photos))
+                    self.assertEqual([h['id'] for h in hits], list(range(1100, 1100-count, -1)))
+                scope = dict(catalog=cat.key, query='test', hits=hits)
+                if hasattr(cat.conn, 'setlimit'):
+                    cat.conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+                page = cat.query(dict(semantic=scope, offset=960, limit=120))
+                self.assertEqual([r['id'] for r in page['photos']], list(range(140, 20, -1)))
+                self.assertTrue(page['hasMore'])
 
     def test_semantic_grid_keeps_rank_and_collection_boundaries(self):
         with tempfile.TemporaryDirectory() as directory:
