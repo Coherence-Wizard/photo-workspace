@@ -288,6 +288,30 @@ def scan_rows(cat):
         last = page[-1]['id']
 
 
+def store_faces(db, iid, found):
+    db.execute('DELETE FROM faces WHERE id=?', (iid,))
+    db.executemany('INSERT INTO faces VALUES (?,?,?,?)', [(iid,*face) for face in found])
+
+
+def index_one_photo(db, cat, root, req):
+    iid = req['id']
+    path = cat.path(cat.photo(iid), require=True)
+    if req['catalog'] != cat.key or path != req['path']:
+        raise ValueError('Photo moved or collection changed. Reopen Identify people.')
+    stamp = adv_stamp(path)
+    cached = db.execute("SELECT path,stamp FROM items WHERE feature='people' AND id=?", (iid,)).fetchone()
+    if cached != (path, stamp):
+        found = list(face_encoder(root)(oriented_image(path)))
+        db.execute('BEGIN IMMEDIATE')
+        if adv_stamp(path) != stamp:
+            raise ValueError('Photo changed during detection. Try again.')
+        db.execute("""INSERT INTO items(feature,id,path,stamp,generation) VALUES ('people',?,?,?,'single')
+            ON CONFLICT(feature,id) DO UPDATE SET path=excluded.path,stamp=excluded.stamp""", (iid,path,stamp))
+        store_faces(db, iid, found)
+        db.commit()
+    return stamp
+
+
 def scan_advanced(db, cat, feature, root):
     if feature == 'versions':
         try:
@@ -323,8 +347,7 @@ def scan_advanced(db, cat, feature, root):
                 if feature == 'versions':
                     index_visual(db, iid, value, keys)
                 if faces:
-                    db.execute('DELETE FROM faces WHERE id=?',(iid,))
-                    db.executemany('INSERT INTO faces VALUES (?,?,?,?)',[(iid,*f) for f in found])
+                    store_faces(db, iid, found)
                 db.commit()
         except (OSError, ValueError, RuntimeError, IndexError) as error:
             errors += 1
@@ -341,7 +364,11 @@ def scan_advanced(db, cat, feature, root):
 
 
 def confirm_faces(db, cat, iid, keys, name, batch, reviewed=None):
-    if not name or any(c in name for c in '/|,\r\n'):
+    return confirm_photo_names(db, cat, iid, dict.fromkeys(keys, name), batch, reviewed)
+
+
+def confirm_photo_names(db, cat, iid, names, batch, reviewed=None):
+    if any(not name or any(c in name for c in '/|,\r\n') for name in names.values()):
         raise ValueError('Enter a single person name.')
     if not cat.settings.get('writesEnabled'):
         raise ValueError('Enable metadata writing to save confirmed People tags.')
@@ -351,18 +378,18 @@ def confirm_faces(db, cat, iid, keys, name, batch, reviewed=None):
         raise ValueError('Photo changed. Rescan before confirming these faces.')
     available = dict(db.execute("""SELECT faces.key,labels.name FROM faces LEFT JOIN labels USING(id,key)
         WHERE faces.id=? AND NOT EXISTS (SELECT 1 FROM skipped_faces s WHERE s.id=faces.id AND s.key=faces.key)""", (iid,)))
-    if not keys or any(key not in available or available[key] not in (None, name) for key in keys):
+    if not names or any(key not in available or available[key] not in (None, name) for key, name in names.items()):
         raise ValueError('Face was removed, skipped or assigned another name. Reopen the review.')
-    if all(available[key] == name for key in keys):
+    if all(available[key] == name for key, name in names.items()):
         return
     if reviewed is not None:
-        rejected = {key for key, in db.execute('SELECT key FROM face_exclusions WHERE id=? AND name=?',(iid,name))}
-        if keys & rejected:
+        rejected = set(db.execute('SELECT key,name FROM face_exclusions WHERE id=?',(iid,)))
+        if rejected.intersection(names.items()):
             raise ValueError('A selected face was excluded for this person. Reopen the review.')
     if reviewed is not None and reviewed != indexed:
         raise ValueError('Photo changed. Reopen the review.')
-    cat.write(iid, {'addTags':['People/' + name]}, batch)
-    db.executemany('INSERT OR REPLACE INTO labels VALUES (?,?,?)', [(iid,key,name) for key in keys])
+    cat.write(iid, {'addTags':['People/' + name for name in sorted(set(names.values()))]}, batch)
+    db.executemany('INSERT OR REPLACE INTO labels VALUES (?,?,?)', [(iid,key,name) for key,name in names.items()])
     db.execute("UPDATE items SET stamp=? WHERE feature='people' AND id=?", (adv_stamp(path),iid))
 
 
@@ -474,6 +501,15 @@ def advanced_request(req):
                 if type(limit) is not int or not 1 <= limit <= 10000:
                     raise ValueError('Choose a result limit between 1 and 10,000.')
                 return [dict(id=i,path=p,score=s) for s,i,p in heapq.nlargest(limit,scores)]
+            single_photo = action == 'advanced-identify-photo'
+            if single_photo:
+                photo_stamp = index_one_photo(db, cat, root, req)
+            if action == 'advanced-confirm-photo':
+                if req['catalog'] != cat.key:
+                    raise ValueError('Collection changed. Reopen Identify people.')
+                db.execute('BEGIN IMMEDIATE')
+                confirm_photo_names(db, cat, req['id'], req['names'], uuid.uuid4().hex, (req['path'], req['stamp']))
+                return True
             if action == 'advanced-person-names':
                 return [name for name, in db.execute('SELECT DISTINCT name FROM labels JOIN faces USING(id,key) ORDER BY name COLLATE NOCASE')]
             if action == 'advanced-face-exclusion':
@@ -510,14 +546,20 @@ def advanced_request(req):
             output = []
             after = tuple(req.get('after') or (0, ''))
             total = beyond_cursor = 0
-            sql = """SELECT faces.rowid,faces.id,key,vector,path,stamp,
+            sql = """SELECT faces.rowid,faces.id,key,vector,path,stamp,name,
                 (SELECT json_group_array(e.name) FROM face_exclusions e WHERE e.id=faces.id AND e.key=faces.key)
                 FROM faces JOIN review_items USING(id)
-                LEFT JOIN labels USING(id,key) WHERE feature='people' AND name IS NULL
+                LEFT JOIN labels USING(id,key) WHERE feature='people'
                 AND NOT EXISTS (SELECT 1 FROM skipped_faces s WHERE s.id=faces.id AND s.key=faces.key)
-                ORDER BY faces.id,faces.key"""
+                """
             params = []
-            if not batch_review:
+            if single_photo:
+                sql += ' AND faces.id=?'
+                params.append(req['id'])
+            else:
+                sql += ' AND name IS NULL'
+            sql += ' ORDER BY faces.id,faces.key'
+            if not batch_review and not single_photo:
                 sql += ' LIMIT 24 OFFSET ?'
                 params.append(offset)
             cursor = db.execute(sql,params)
@@ -528,7 +570,7 @@ def advanced_request(req):
                 if matrix is not None:
                     vectors = np.stack([np.frombuffer(r[3],'float32') for r in rows])
                     scores = np.einsum('ik,jk->ij',vectors,matrix)
-                for index,(rowid,iid,key,_,path,stamp,excluded) in enumerate(rows):
+                for index,(rowid,iid,key,_,path,stamp,confirmed,excluded) in enumerate(rows):
                     guess = ''
                     if scores is not None:
                         row_scores = scores[index]
@@ -545,7 +587,9 @@ def advanced_request(req):
                         beyond_cursor += 1
                         if len(output) == batch_size or req.get('countOnly'): continue
                     preview, = db.execute('SELECT preview FROM faces WHERE rowid=?',(rowid,)).fetchone()
-                    output.append(dict(id=iid,key=key,path=path,stamp=stamp,preview=base64.b64encode(preview).decode(),guess=guess))
+                    output.append(dict(id=iid,key=key,path=path,stamp=stamp,preview=base64.b64encode(preview).decode(),guess=guess,confirmed=confirmed))
+            if single_photo:
+                return dict(faces=output, stamp=photo_stamp)
             if batch_review:
                 return dict(catalog=cat.key,faces=output,more=beyond_cursor>batch_size,total=total)
             return output

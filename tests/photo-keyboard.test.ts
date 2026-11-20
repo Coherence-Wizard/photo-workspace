@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { buildSync } from 'esbuild';
 import { createRequire } from 'node:module';
 
-function loadViews() {
+function loadViews(overrides: Record<string, unknown> = {}) {
   const doc = {}, handlers: any[] = [];
   const element = (): any => ({ ownerDocument: doc, addClass() {}, createDiv: element, createEl: element, setAttribute() {}, querySelectorAll: () => [], querySelector: () => null, focus() {} });
   class ItemView {
@@ -12,7 +12,7 @@ function loadViews() {
   }
   const code = buildSync({ entryPoints: ['src/views.ts'], bundle: true, platform: 'node', format: 'cjs', external: ['obsidian', 'electron'], loader: { '.py': 'text' }, write: false }).outputFiles[0].text;
   const module = { exports: {} as any }, native = createRequire(import.meta.url);
-  new Function('require', 'module', 'exports', code)((name: string) => name === 'obsidian' ? { ItemView, Plugin: class {}, PluginSettingTab: class {}, Modal: class {}, AbstractInputSuggest: class {}, SuggestModal: class {} } : name === 'electron' ? {} : native(name), module, module.exports);
+  new Function('require', 'module', 'exports', code)((name: string) => name === 'obsidian' ? { ItemView, Plugin: class {}, PluginSettingTab: class {}, Modal: class {}, AbstractInputSuggest: class {}, SuggestModal: class {}, ...overrides } : name === 'electron' ? {} : native(name), module, module.exports);
   return { View: module.exports.BrowserView, handlers, doc };
 }
 
@@ -43,4 +43,60 @@ test('save and undo shortcuts are scoped to photo panes and preserve text-field 
   assert.deepEqual([saved, undone, redone], [1, 1, 1]);
   callback(event('z', true)); assert.equal(undone, 1);
   plugin.busy = true; callback(event('s')); assert.equal(saved, 1);
+});
+
+
+test('Identify people in grid and preview reviews only the clicked photo and saves edited names on confirmation', async () => {
+  let choose: () => void, opened: Promise<void>, save: any;
+  const inputs: any[] = [];
+  const el = (): any => ({
+    empty() {}, setText() {}, addEventListener() {}, createSpan: el, createDiv: el,
+    createEl(tag: string, options: any) {
+      const child = el();
+      if (tag === 'input') inputs.push(child);
+      if (options.text === 'Save names') save = child;
+      return child;
+    }
+  });
+  class Modal {
+    titleEl = el(); contentEl = el();
+    open() { opened = (this as any).onOpen(); }
+    close() { (this as any).onClose(); }
+  }
+  class Menu {
+    addItem(build: any) {
+      let title = '';
+      const item = {setTitle(s: string) {title = s; return item;}, setDisabled() {return item;}, setIcon() {return item;},
+        onClick(fn: () => void) {if (title === 'Identify people') choose = fn; return item;}};
+      build(item); return this;
+    }
+    addSeparator() {return this;} showAtMouseEvent() {}
+  }
+  const {View} = loadViews({Modal, Menu, Notice:class {}});
+  const calls: any[] = [];
+  const photo = {id:2, path:'/fixture/two.jpg', name:'two.jpg', tags:[]};
+  const catalog = {key:'fixture'};
+  const plugin = {app:{}, settings:{writesEnabled:true}, catalog, emit() {}, bridge:{async run(action: string, payload: any) {
+    calls.push({action, payload});
+    if (action === 'advanced-identify-photo') return {stamp:'test',faces:[
+      {key:'a',guess:'Suggestion',preview:''},{key:'b',guess:'',preview:''}]};
+    if (action === 'photo') return photo;
+    if (action === 'catalog') return catalog;
+    return true;
+  }}};
+  const view = new View({},plugin);
+  view.updatePhoto = () => {};
+  view.selected = new Set([1,2]);
+  for (const mode of ['grid','preview']) {
+    view.mode = mode; calls.length = inputs.length = 0;
+    view.photoMenu({preventDefault() {}},photo); choose!(); await opened!;
+    assert.deepEqual(calls.map(c => c.action), ['advanced-status','advanced-identify-photo']);
+    assert.equal(calls[1].payload.id,2);
+    assert.equal(inputs[0].value,'Suggestion');
+    inputs[0].value = 'Reviewed';
+    await save.onclick();
+    assert.deepEqual(calls[2], {action:'advanced-confirm-photo',payload:{
+      feature:'people',id:2,path:photo.path,catalog:'fixture',stamp:'test',names:{a:'Reviewed'}
+    }});
+  }
 });

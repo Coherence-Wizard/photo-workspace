@@ -25,6 +25,52 @@ class AdvancedTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'Set up'):
                 bridge.dispatch(req)
 
+    def test_identify_one_photo_and_save_reviewed_names(self):
+        try:
+            import numpy as np
+            from PIL import Image
+            bridge.exiftool_path('')
+        except (ImportError, ValueError):
+            self.skipTest('Photo analysis and metadata helpers required')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = fixture(root, count=2)
+            settings['writeMode'] = 'embedded'
+            req = dict(settings=settings, dataDir=str(root/'plugin-data'), feature='people')
+            marker = root/'plugin-data/advanced/people.ready'
+            marker.parent.mkdir(); marker.touch()
+            cat = bridge.Catalog(bridge.folder_request(req))
+            with closing(cat.conn):
+                path = cat.photo(1)['path']
+                other = Path(cat.photo(2)['path'])
+                target = dict(id=1,path=path,catalog=cat.key)
+            def run(action, **args):
+                return bridge.dispatch(dict(req, action=action, **{**target, **args}))
+            vectors = [np.array(row,'float32').tobytes() for row in ([1,0],[0,1],[-1,0])]
+            found = [(key, vec, b'preview') for key,vec in zip('abc',vectors)]
+            original = Path(path).read_bytes()
+            untouched = other.read_bytes()
+            with patch.object(bridge, 'face_encoder', return_value=lambda img: found) as detector:
+                first = run('advanced-identify-photo')
+                cached = run('advanced-identify-photo')
+                self.assertEqual(cached, first)
+                detector.assert_called_once()
+                self.assertEqual([f['key'] for f in first['faces']], list('abc'))
+                self.assertEqual(Path(path).read_bytes(), original)
+                with self.assertRaisesRegex(ValueError, 'Photo moved'):
+                    run('advanced-identify-photo', path=str(other))
+                with self.assertRaisesRegex(ValueError, 'Photo changed'):
+                    run('advanced-confirm-photo', names={'a':'Alex'}, stamp='stale')
+                run('advanced-confirm-photo', names={'a':'Alex','b':'Blair'}, stamp=first['stamp'])
+                reviewed = run('advanced-identify-photo')['faces']
+                self.assertEqual([f['confirmed'] for f in reviewed], ['Alex','Blair',None])
+                tags = bridge.exif(bridge.exiftool_path(''), ['-s3','-XMP-lr:HierarchicalSubject',path])
+                self.assertIn('People|Alex', tags)
+                self.assertIn('People|Blair', tags)
+                self.assertEqual(other.read_bytes(), untouched)
+                second = run('advanced-identify-photo', id=2, path=str(other))['faces']
+                self.assertEqual([f['guess'] for f in second], ['Alex','Blair',''])
+
     def test_duplicate_results_preserve_ids_tags_and_ratings(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

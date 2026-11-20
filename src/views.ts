@@ -1,3 +1,4 @@
+import { IdentifyPeople } from './identify-people';
 import { ItemView, WorkspaceLeaf, Notice, Setting, normalizePath, FileSystemAdapter, Menu, TFolder, TFile, setIcon } from 'obsidian';
 import { extname, join, dirname, relative, basename } from 'node:path';
 import PhotoWorkspace, { TextPrompt } from './main';
@@ -601,6 +602,7 @@ export class BrowserView extends PhotoView {
       .addItem(i => i.setTitle('I’m Feeling Lucky').setIcon('wand-sparkles').onClick(() => { if (this.mode === 'preview') { this.commitRecipe({ ...this.recipe, auto: 100 }); this.plugin.emit('selection'); } else void this.plugin.luckyBatch(); }))
       .addItem(i => i.setTitle('Export photos…').setIcon('download').onClick(() => this.plugin.exportPhotos()))
       .addItem(i => i.setTitle('Rotate').setIcon('rotate-cw').onClick(() => { void this.rotateSelected(); }))
+      .addItem(i => i.setTitle('Identify people').setIcon('users').setDisabled(!photo.path).onClick(() => new IdentifyPeople(this.plugin, this, photo).open()))
       .addItem(i => i.setTitle('Add Tag').setIcon('tags').onClick(() => this.plugin.tagPrompt()))
       .addItem(i => i.setTitle('Create photo note').setIcon('file-plus').onClick(() => invoke(() => this.plugin.createPhotoNote(photo))))
       .addItem(i => i.setTitle(this.mode === 'preview' ? 'Return to thumbnails' : 'Open preview').setIcon('image').onClick(() => { if (this.mode === 'preview') this.showGrid(); else void this.openPhoto(photo); }))

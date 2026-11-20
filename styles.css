@@ -151,3 +151,6 @@
 .pw-face-count { color: var(--text-muted); font-size: var(--font-ui-small); font-variant-numeric: tabular-nums; }
 
 .pw-helper-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+
+.pw-photo-faces { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px; margin: 12px 0; }
+.pw-photo-faces input { width: 100%; }
