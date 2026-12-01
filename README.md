@@ -44,7 +44,7 @@ You may keep photos inside or outside the vault. Removable drives must be connec
 - Resize thumbnails; double-click for preview, with a zoom slider and drag-to-pan.
 - Right-click photos for **Open With Explorer** (Finder on Mac), **Open With App**, **Add Tag**, **Rotate**, **Cut**, **Copy**, **Paste**, **Rename**, **Delete**, and export.
 
-Cut/Copy/Paste use the plugin’s internal clipboard. Paste destinations must be inside the selected photo collection. Copies get unique names. Rename retains the file extension and moves matching sidecars. Delete uses system Trash/Recycle Bin after confirmation; restore there and refresh. Metadata Undo does not restore deleted files.
+Cut/Copy/Paste use the plugin’s internal clipboard. Paste destinations must be inside the selected photo collection. Copies get unique names. Rename retains the file extension and moves matching sidecars. Select one or more thumbnails, or open a photo in preview, and press **Delete** or **Backspace** to open the **Move to Trash** confirmation. Deleted photos go to the system Trash/Recycle Bin; restore there and refresh. Metadata Undo does not restore deleted files.
 
 ## Keyboard controls
 

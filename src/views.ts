@@ -59,7 +59,6 @@ export class TagsView extends PhotoView {
       this.plugin.settings.customTags[key] = [...new Set([...(this.plugin.settings.customTags[key] ?? []), ...tags])];
       void this.plugin.save(); this.render();
     }).open(), 'Create tag');
-    upper.createEl('p', { cls: 'pw-hint', text: 'Cmd/Ctrl-click selects multiple tags; Shift-click selects a range.' });
     const search = upper.createEl('input', { type: 'search', placeholder: 'Find a tag…', cls: 'pw-search' }); search.value = this.search;
     const tree = upper.createDiv('pw-tag-tree');
     const renderTree = () => {
@@ -283,7 +282,13 @@ export class BrowserView extends PhotoView {
       else if (event.shiftKey) this.redoRecipe(); else void this.undoEdit();
     }, { capture: true });
     this.registerDomEvent(this.contentEl, 'keydown', event => {
-      if (this.plugin.busy || this.plugin.scanning || event.defaultPrevented || (event.target as HTMLElement).closest('input,textarea,select,[contenteditable=true]') || event.altKey) return;
+      if (this.plugin.busy || this.plugin.scanning || event.defaultPrevented || (event.target as HTMLElement).closest('input,textarea,select,[contenteditable]:not([contenteditable=false])') || event.altKey) return;
+      if ((event.key === 'Delete' || event.key === 'Backspace') && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.isComposing && this.selected.size) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) this.plugin.deletePhotos([...this.selected]);
+        return;
+      }
       if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.repeat && /^[1-5]$/.test(event.key)) { event.preventDefault(); void this.plugin.apply({ rating: Number(event.key) }); return; }
       if (!event.metaKey && !event.ctrlKey && !event.repeat && event.key.toLowerCase() === 't') { event.preventDefault(); this.plugin.tagPrompt(); return; }
       if (this.cropMode && (event.key === 'Escape' || event.key === 'Enter')) { event.preventDefault(); this.finishCrop(event.key === 'Enter'); return; }

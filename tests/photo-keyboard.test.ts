@@ -31,6 +31,27 @@ test('thumbnail arrows select, extend selection and load the next page; T opens 
   keydown({ key: 't', target: { closest: () => ({}) }, preventDefault() {} }); assert.equal(tags, 1);
 });
 
+test('Delete and Backspace confirm the photo selection only in the focused photo pane', async () => {
+  const { View, handlers } = loadViews();
+  const requests: number[][] = [];
+  const plugin = { settings: {recipes:{}}, subscribe: () => () => {}, emit() {}, deletePhotos(ids: number[]) { requests.push(ids); } };
+  const view = new View({}, plugin);
+  view.renderToolbar = view.renderFooter = () => {};
+  await view.onOpen();
+  const handle = handlers.find(h => h.target === view.contentEl).callback;
+  const press = (key: string, options = {}) => handle({
+    key, target: {closest: () => null}, preventDefault() {}, stopPropagation() {}, ...options
+  });
+  view.selected = new Set([2, 4]);
+  press('Delete');
+  view.mode = 'preview'; view.selected = new Set([4]);
+  press('Backspace');
+  for (const options of [{repeat:true}, {metaKey:true}, {ctrlKey:true}, {shiftKey:true}, {altKey:true},
+    {isComposing:true}, {defaultPrevented:true}, {target:{closest:() => ({})}}]) press('Delete', options);
+  view.selected.clear(); press('Backspace');
+  assert.deepEqual(requests, [[2, 4], [4]]);
+});
+
 test('save and undo shortcuts are scoped to photo panes and preserve text-field undo', async () => {
   const { View, handlers, doc } = loadViews();
   const plugin: any = { settings: { recipes: {} }, subscribe: () => () => {}, emit() {} };

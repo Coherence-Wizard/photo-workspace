@@ -222,7 +222,7 @@ export default class PhotoWorkspace extends Plugin {
   }
   deletePhotos(ids: number[], review?: { path: string; verify: () => Promise<void>; removed: () => void }): void {
     const catalog = this.catalog?.key;
-    const subject = review ? '“' + review.path + '” and its associated sidecars' : ids.length + ' photos and their associated sidecars';
+    const subject = review ? '“' + review.path + '” and its associated sidecars' : ids.length === 1 ? '1 photo and its associated sidecars' : ids.length + ' photos and their associated sidecars';
     new ConfirmAction(this, 'Delete photos', `Move ${subject} to the system Trash/Recycle Bin? Restore them there if needed.`, 'Move to Trash', () => {
       if (catalog !== this.catalog?.key) { new Notice('Collection changed. Reopen Delete.'); return; }
       void this.fileBatch(ids, async (id, connection) => {
