@@ -37,6 +37,11 @@ def atomic_json(path, value):
             os.unlink(temporary)
 
 
+def journal_paths(directory):
+    # Both AppleDouble companions and unfinished atomic writes have dot-prefixed names.
+    return directory.glob('[!.]*.json')
+
+
 def digest(path):
     if not Path(path).exists():
         return None
@@ -644,8 +649,8 @@ class Catalog:
             if isinstance(value, dict): return {key: mapping.get(item, item) if key in ['source', 'target'] and isinstance(item, str) else rewrite(item) for key, item in value.items()}
             if isinstance(value, list): return [rewrite(item) for item in value]
             return value
-        for record_path in self.journal.glob('*.json'):
-            record = json.loads(record_path.read_text())
+        for record_path in journal_paths(self.journal):
+            record = json.loads(record_path.read_text('utf-8'))
             if record.get('imageId') == iid: atomic_json(record_path, rewrite(record))
         self.pending = rewrite(self.pending)
         atomic_json(self.state_path, self.pending)
@@ -702,8 +707,8 @@ class Catalog:
             raise
 
     def recover_file_operations(self):
-        for path in (self.data / 'file-operations').glob('*.json'):
-            record = json.loads(path.read_text())
+        for path in journal_paths(self.data / 'file-operations'):
+            record = json.loads(path.read_text('utf-8'))
             if record['status'] != 'prepared' or record['operation'] != 'move': continue
             pairs = [(Path(a), Path(b)) for a,b in record['pairs']]
             if all(digest(b) == record['hashes'][str(a)] and (not a.exists() or digest(a) == record['hashes'][str(a)]) for a,b in pairs):
@@ -716,7 +721,7 @@ class Catalog:
         if not self.journal.exists():
             return
         records = []
-        for path in self.journal.glob('*.json'):
+        for path in journal_paths(self.journal):
             record = json.loads(path.read_text('utf-8'))
             if record['status'] == 'undo-prepared':
                 current = digest(record['target'])
@@ -817,7 +822,7 @@ class Catalog:
             if stage.exists(): stage.unlink()
 
     def undo(self, pixels=False, image_id=None):
-        records = [json.loads(p.read_text('utf-8')) for p in self.journal.glob('*.json')]
+        records = [json.loads(p.read_text('utf-8')) for p in journal_paths(self.journal)]
         active = [r for r in records if r['status'] == 'committed' and ((r.get('kind') == 'pixels') if pixels else (r.get('kind') != 'pixels')) and (image_id is None or r['imageId'] == image_id)]
         if not active:
             return {'restored': 0, 'ids': [], 'errors': []}
@@ -939,7 +944,7 @@ def dispatch(request):
         if action == 'undo-pixels':
             return cat.undo(pixels=True, image_id=request.get('id'))
         if action == 'pixel-state':
-            records = [json.loads(p.read_text('utf-8')) for p in cat.journal.glob('*.json')]
+            records = [json.loads(p.read_text('utf-8')) for p in journal_paths(cat.journal)]
             latest = {}
             for record in sorted(records, key=lambda r: r['created']):
                 if record.get('kind') == 'pixels' and record['status'] == 'committed':
@@ -950,7 +955,7 @@ def dispatch(request):
         if action == 'release':
             # Explicitly discard local overlays; does not write image or catalog metadata.
             ids = {int(i) for i in request.get('ids', [])}
-            for path in cat.journal.glob('*.json'):
+            for path in journal_paths(cat.journal):
                 record = json.loads(path.read_text('utf-8'))
                 if record['imageId'] in ids and record['status'] == 'committed':
                     record['status'] = 'released'

@@ -232,6 +232,8 @@ class CatalogTests(unittest.TestCase):
         self.write({'rating': 5})
         record_path = next(self.data.glob('*/journal/*.json'))
         record = json.loads(record_path.read_text())
+        record_path.with_name('._' + record_path.name).write_bytes(bytes(37) + b'\xb0')
+        record_path.with_name('.photo-interrupted.json').write_bytes(b'{')
         record['status'] = 'prepared'
         record_path.write_text(json.dumps(record))
         next(self.data.glob('*/pending.json')).unlink()
@@ -436,6 +438,7 @@ class WorkflowTests(unittest.TestCase):
         cat = bridge.Catalog(req)
         journal = cat.data / 'file-operations'; journal.mkdir(parents=True, exist_ok=True)
         bridge.atomic_json(journal / 'interrupted.json', {'id':photo['id'], 'operation':'move', 'pairs':[[str(source),str(target)]], 'hashes':{str(source):before}, 'status':'prepared'})
+        (journal / '._interrupted.json').write_bytes(bytes(37) + b'\xb0')
         cat.conn.close()
         self.call('scan')
         self.assertEqual(self.call('catalog')['count'], 4)

@@ -37,7 +37,7 @@ You may keep photos inside or outside the vault. Removable drives must be connec
 ## Organize and browse
 
 - Independently scrollable tag and vault-folder trees, photo counts, and expand/collapse-all controls.
-- Click a folder to show thumbnails. **Include subfolders when browsing** chooses direct-folder photos only or a scrolling hierarchy with folder dividers.
+- Click a folder to show its thumbnails. The current folder stays highlighted in **Vault folders**. Right-click a folder and choose **Change folder color…** to color its icon or restore the theme default. **Include subfolders when browsing** chooses direct-folder photos only or a scrolling hierarchy with folder dividers.
 - Cmd/Ctrl-click or Shift-click to select multiple photos. Drag them onto a tag to assign it to every selected photo.
 - Type to find existing tags. Right-click tags to rename or delete them across the collection. Select multiple tags with Cmd/Ctrl or Shift to delete them in one reviewed batch; including subtags is optional.
 - Filter by tag, folder, text, rating, color or pick label, date, camera, lens, format, orientation, GPS presence, or untagged photos. Save filters for reuse.

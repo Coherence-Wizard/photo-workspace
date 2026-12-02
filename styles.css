@@ -90,6 +90,17 @@
 .pw-folder-row { padding-left: calc(var(--pw-depth) * 13px); }
 .pw-folder-row button { display: flex; align-items: center; gap: 5px; width: 100%; justify-content: flex-start; box-shadow: none; background: transparent; font-size: 12px; padding: 4px 0; height: auto; }
 .pw-folder-row button:hover { background: var(--background-modifier-hover); }
+.pw-folder-row.is-current {
+  background-color: var(--nav-item-background-active, var(--background-modifier-active-hover));
+  box-shadow: inset 3px 0 var(--interactive-accent);
+  border-radius: var(--radius-s);
+}
+.pw-folder-row.is-current .pw-folder-label { font-weight: var(--font-semibold); }
+.pw-folder-icon { display: inline-flex; flex-shrink: 0; }
+.pw-folder-palette { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-bottom: 1em; }
+.pw-folder-palette button { gap: 6px; }
+.pw-folder-palette button[aria-pressed="true"] { outline: 2px solid var(--interactive-accent); }
+.pw-folder-swatch { width: 0.8em; height: 0.8em; border-radius: 50%; }
 .pw-folder-row svg { width: 14px; height: 14px; }
 .pw-toolbar input.pw-zoom-slider { width: 150px; }
 .pw-zoom-label { min-width: 40px; font-size: 12px; }
@@ -105,7 +116,7 @@
 .pw-tree-count { color: var(--text-muted); font-size: 11px; margin-left: auto; padding: 0 5px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .pw-setup-help h4 { margin-top: 2.2em; margin-bottom: .8em; }
 .pw-setup-help > a { display: inline-block; margin-bottom: 1em; }
-.pw-scan-result { font-size: 12px; max-width: 340px; white-space: normal; }
+.pw-scan-result { font-size: 12px; margin-top: var(--size-4-2); overflow-wrap: anywhere; }
 .pw-scan-result.is-verified { color: var(--text-success, #34945e); font-weight: 600; }
 .pw-scan-result.is-warning { color: var(--text-warning); }
 .pw-scan-errors { max-height: 160px; overflow: auto; font-size: 12px; overflow-wrap: anywhere; }

@@ -1,6 +1,7 @@
+import { FolderColorPicker } from './folder-colors';
 import { IdentifyPeople } from './identify-people';
 import { ItemView, WorkspaceLeaf, Notice, Setting, normalizePath, FileSystemAdapter, Menu, TFolder, TFile, setIcon } from 'obsidian';
-import { extname, join, dirname, relative, basename } from 'node:path';
+import { extname, join, dirname, relative, basename, sep } from 'node:path';
 import PhotoWorkspace, { TextPrompt } from './main';
 import { Photo, Filters, Recipe, COLORS, PICKS, freshRecipe, rotateRecipe, toggleSelection, MetadataPatch, parsePhotoTags } from './types';
 import { moveCrop, resizeCrop, drawCrop, fitCropRatio, type Handle } from './crop';
@@ -33,12 +34,17 @@ export class TagsView extends PhotoView {
   private collapsed = new Set<string>();
   private foldersClosed = new Set<string>();
   private tagsAllClosed = false;
+  private folderRows = new Map<string, HTMLElement>();
+  private highlightedPath: string | null = null;
   private foldersAllClosed = true;
   getViewType(): string { return VIEW_TYPES.tags; }
   getDisplayText(): string { return 'Photo tags'; }
   getIcon(): string { return 'tags'; }
   async onOpen(): Promise<void> {
     this.base(); for (const entry of this.app.vault.getAllLoadedFiles()) if (entry instanceof TFolder) this.foldersClosed.add(entry.path); this.contentEl.addClass('pw-navigation'); this.listen('catalog', () => this.render()); this.listen('tags', () => this.render()); this.listen('selection', () => this.renderActions()); this.listen('status', () => this.renderActions());
+    this.listen('filters', () => this.syncFolderHighlight());
+    this.listen('browser-folder', () => this.syncFolderHighlight());
+    this.listen('folder-colors', () => this.render());
     this.registerEvent(this.app.vault.on('create', () => this.render()));
     this.registerEvent(this.app.vault.on('delete', () => this.render()));
     this.registerEvent(this.app.vault.on('rename', () => this.render()));
@@ -142,8 +148,27 @@ export class TagsView extends PhotoView {
       const key = process.platform === 'win32' ? absolute.toLowerCase() : absolute;
       row.createSpan({ cls: 'pw-tree-count', text: (this.plugin.catalog?.folderCounts?.[key] ?? 0).toLocaleString(), attr: { title: 'Indexed photos in this folder and its subfolders' } });
     };
-    const rootRow = folderTree.createDiv('pw-folder-row');
-    button(rootRow, 'All vault photos', () => { void openFolder(''); }).addClass('pw-folder-label'); count(rootRow, '');
+    this.folderRows.clear();
+    const addFolder = (row: HTMLElement, path: string, name: string) => {
+      this.folderRows.set(path, row);
+      const entry = button(row, '', () => { void openFolder(path); }, path || name);
+      entry.addClass('pw-folder-label');
+      const icon = entry.createSpan({ cls: 'pw-folder-icon' });
+      setIcon(icon, 'folder');
+      const color = this.plugin.settings.folderColors['/' + path];
+      if (color) icon.style.color = color;
+      entry.createSpan({ text: name });
+      count(row, path);
+      row.addEventListener('contextmenu', event => {
+        event.preventDefault();
+        const menu = new Menu().addItem(i => i.setTitle('Change folder color…').setIcon('palette')
+          .onClick(() => new FolderColorPicker(this.plugin, path, name).open()));
+        if (adapter instanceof FileSystemAdapter) menu.addItem(i => i.setTitle('Paste').setIcon('clipboard-paste')
+          .setDisabled(!this.plugin.clipboard).onClick(() => this.plugin.pastePhotos(join(adapter.getBasePath(), path))));
+        menu.showAtMouseEvent(event);
+      });
+    };
+    addFolder(folderTree.createDiv('pw-folder-row'), '', 'All vault photos');
     const walk = (folder: TFolder, parent: HTMLElement, depth: number) => {
       for (const child of folder.children.filter((entry): entry is TFolder => entry instanceof TFolder).sort((a, b) => a.name.localeCompare(b.name))) {
         const row = parent.createDiv('pw-folder-row'); row.style.setProperty('--pw-depth', String(depth));
@@ -152,16 +177,39 @@ export class TagsView extends PhotoView {
           const toggle = button(row, '', () => { if (closed) this.foldersClosed.delete(child.path); else this.foldersClosed.add(child.path); this.render(); }, closed ? 'Expand folder' : 'Collapse folder');
           toggle.addClass('pw-tree-toggle'); setIcon(toggle, closed ? 'chevron-right' : 'chevron-down');
         } else row.createSpan({ cls: 'pw-tree-spacer' });
-        const entry = button(row, '', () => { void openFolder(child.path); }, child.path); entry.addClass('pw-folder-label');
-        setIcon(entry.createSpan(), 'folder'); entry.createSpan({ text: child.name }); count(row, child.path);
-        row.addEventListener('contextmenu', event => { event.preventDefault(); if (adapter instanceof FileSystemAdapter) new Menu().addItem(i => i.setTitle('Paste').setIcon('clipboard-paste').setDisabled(!this.plugin.clipboard).onClick(() => this.plugin.pastePhotos(join(adapter.getBasePath(), child.path)))).showAtMouseEvent(event); });
+        addFolder(row, child.path, child.name);
         if (!closed) walk(child, parent, depth + 1);
       }
     };
     walk(this.app.vault.getRoot(), folderTree, 0);
+    this.syncFolderHighlight(true);
     if (upperHeight) upper.style.height = upperHeight;
     upper.scrollTop = upperScroll; lower.scrollTop = lowerScroll; this.renderActions();
   }
+  private syncFolderHighlight(redrawn = false): void {
+    const absolute = this.plugin.activeBrowser?.filters.folderAbsolute;
+    const adapter = this.app.vault.adapter;
+    const path = absolute && adapter instanceof FileSystemAdapter
+      ? relative(adapter.getBasePath(), absolute).split(sep).join('/')
+      : null;
+    const changed = path !== this.highlightedPath;
+    if (!changed && !redrawn) return;
+    const previous = this.highlightedPath === null ? null : this.folderRows.get(this.highlightedPath);
+    previous?.removeClass('is-current');
+    previous?.querySelector('button.pw-folder-label')?.removeAttribute('aria-current');
+    this.highlightedPath = path;
+    if (path === null) return;
+    const row = this.folderRows.get(path);
+    if (!row && changed && this.app.vault.getFolderByPath(path)) {
+      const parts = path.split('/');
+      for (let i = 1; i < parts.length; i++) this.foldersClosed.delete(parts.slice(0, i).join('/'));
+      this.render();
+      return;
+    }
+    row?.addClass('is-current');
+    row?.querySelector('button.pw-folder-label')?.setAttribute('aria-current', 'location');
+  }
+
   private renderActions(): void {
     this.contentEl.querySelector('.pw-library-actions')?.remove();
     const browser = this.plugin.activeBrowser;
@@ -309,7 +357,7 @@ export class BrowserView extends PhotoView {
     this.pageObserver?.disconnect(); this.requestId++; this.previewId++; this.cancelDrag?.(); this.observer?.disconnect(); this.thumbnails.dispose(); this.bitmap?.close();
     if (this.recipeTimer) clearTimeout(this.recipeTimer); if (this.renderTimer) clearTimeout(this.renderTimer);
     if (this.current && this.mode === 'preview') await this.plugin.saveRecipe(this.current.id, this.recipe, this.recipeCatalog);
-    if (this.plugin.activeBrowser === this) this.plugin.activeBrowser = null;
+    if (this.plugin.activeBrowser === this) { this.plugin.activeBrowser = null; this.plugin.emit('browser-folder'); }
   }
   renderToolbar(): void {
     this.toolbar.empty();
@@ -358,6 +406,7 @@ export class BrowserView extends PhotoView {
     if (this.plugin.busy) button(this.footer, 'Cancel batch', () => { this.plugin.cancelled = true; });
   }
   async reload(preserveSelection = false): Promise<void> {
+    if (this.plugin.activeBrowser === this) this.plugin.emit('browser-folder');
     if (this.plugin.busy) return;
     this.pageObserver?.disconnect();
     this.cancelDrag?.();

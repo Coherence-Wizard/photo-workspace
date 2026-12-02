@@ -39,6 +39,7 @@ export interface Settings {
   photoFolder: string; pythonPath: string; exiftoolPath: string;
   writesEnabled: boolean;
   writeMode: 'sidecar' | 'embedded'; sidecarNaming: 'full' | 'stem';
+  folderColors: Record<string, string>;
   includeSubfolders: boolean;
   showHiddenPhotos: boolean;
   faceReviewBatchSize: number;
@@ -52,7 +53,7 @@ export const DEFAULT_SETTINGS: Settings = {
   photoFolder: '', pythonPath: '', exiftoolPath: '', writesEnabled: false,
   showHiddenPhotos: false, faceReviewBatchSize: 48,
   semanticResultLimit: 500,
-  includeSubfolders: true, writeMode: 'embedded', sidecarNaming: 'full', thumbnailSize: 180,
+  folderColors: {}, includeSubfolders: true, writeMode: 'embedded', sidecarNaming: 'full', thumbnailSize: 180,
   savedFilters: [], recipes: {}, exportFolder: 'Photo exports', customTags: {},
 };
 export type MetadataPatch = Partial<Pick<Photo, 'rating' | 'color' | 'pick' | 'title' | 'caption'>> & { addTags?: string[]; removeTags?: string[] };

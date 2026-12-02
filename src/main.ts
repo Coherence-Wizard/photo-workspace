@@ -1,6 +1,6 @@
 import type { HelpSection } from './helper-help';
 import { registerAdvanced, advancedSettings } from './advanced';
-import { Plugin, PluginSettingTab, Setting, Modal, Notice, FileSystemAdapter, WorkspaceLeaf, TFile, normalizePath, AbstractInputSuggest } from 'obsidian';
+import { Plugin, PluginSettingTab, Setting, Modal, Notice, FileSystemAdapter, WorkspaceLeaf, TFolder, TFile, normalizePath, AbstractInputSuggest } from 'obsidian';
 import { join, dirname, basename, extname } from 'node:path';
 import { reconcileSavedRecipes } from './save-edits';
 import { ExportPhotos } from './export';
@@ -32,6 +32,12 @@ export default class PhotoWorkspace extends Plugin {
     const adapter = this.app.vault.adapter;
     if (!(adapter instanceof FileSystemAdapter)) { new Notice('Coherence Photo requires desktop filesystem access.'); return; }
     this.bridge = new Bridge(() => this.settings, join(adapter.getBasePath(), this.app.vault.configDir, 'plugins', this.manifest.id, 'local-data'), adapter.getBasePath());
+    this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
+      if (file instanceof TFolder) this.moveFolderColors(oldPath, file.path);
+    }));
+    this.registerEvent(this.app.vault.on('delete', file => {
+      if (file instanceof TFolder) this.moveFolderColors(file.path, null);
+    }));
     this.registerView(VIEW_TYPES.tags, leaf => new TagsView(leaf, this));
     this.registerView(VIEW_TYPES.filters, leaf => new FiltersView(leaf, this));
     this.registerView(VIEW_TYPES.browser, leaf => new BrowserView(leaf, this));
@@ -82,6 +88,17 @@ export default class PhotoWorkspace extends Plugin {
     this.app.workspace.onLayoutReady(() => { if (this.hasConnection()) void this.refresh(); });
   }
   onunload(): void { this.bridge?.stop(); }
+  private moveFolderColors(oldPath: string, newPath: string | null): void {
+    const colors = this.settings.folderColors, prefix = '/' + oldPath;
+    const entries = Object.entries(colors).filter(([key]) => key === prefix || key.startsWith(prefix + '/'));
+    if (!entries.length) return;
+    for (const [key, color] of entries) {
+      delete colors[key];
+      if (newPath !== null) colors['/' + newPath + key.slice(prefix.length)] = color;
+    }
+    this.emit('folder-colors');
+    void this.save().catch(error => this.fail(error));
+  }
   save(): Promise<void> {
     this.saveChain = this.saveChain.catch(() => {}).then(() => this.saveData(this.settings));
     return this.saveChain;
@@ -410,7 +427,7 @@ function renderSettings(el: HTMLElement, plugin: PhotoWorkspace): void {
   new Setting(el).setName('Python executable').setDesc('Leave blank to detect Python 3.').addText(t => t.setValue(settings.pythonPath).onChange(async v => { settings.pythonPath = v.trim(); await plugin.save(); }));
   new Setting(el).setName('ExifTool executable').setDesc('Leave blank to detect a separately installed ExifTool, or enter its full executable path.').addText(t => t.setValue(settings.exiftoolPath).onChange(async v => { settings.exiftoolPath = v.trim(); await plugin.save(); }));
   const scanSetting = new Setting(el).setName('Scan photos').setDesc('Reads image files and their existing tags, ratings, and properties into a local index. Finds new or changed photos and removes missing ones from the index. It does not change your photos. Large first scans can take a while; later scans reuse unchanged files.');
-  const scanStatus = scanSetting.controlEl.createSpan({ cls: 'pw-scan-result', attr: { role: 'status', 'aria-live': 'polite' } });
+  const scanStatus = scanSetting.infoEl.createDiv({ cls: 'pw-scan-result', attr: { role: 'status', 'aria-live': 'polite' } });
   const errors = el.createEl('details', { cls: 'pw-scan-errors' });
   const updateStatus = () => {
     const result = plugin.scanResult?.key === plugin.connectionKey() ? plugin.scanResult : null;
