@@ -153,8 +153,11 @@ export default class PhotoWorkspace extends Plugin {
         this.status = `Reading metadata: ${progress.processed.toLocaleString()} / ${progress.total.toLocaleString()}${progress.errors ? ` · ${progress.errors} unreadable` : ''}`; this.emit('status');
       });
       if (key !== this.connectionKey()) return;
+      this.status = 'Checking saved photo edits…'; this.emit('status');
       await this.bridge.run('recover');
+      this.status = 'Updating photo and folder counts…'; this.emit('status');
       this.catalog = await this.bridge.run<CatalogInfo>('catalog');
+      this.status = 'Restoring saved adjustments…'; this.emit('status');
       await reconcileSavedRecipes(this);
       const report = scanned?.scanReport;
       const failed = report?.failed ?? 0;
