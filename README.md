@@ -37,14 +37,16 @@ You may keep photos inside or outside the vault. Removable drives must be connec
 ## Organize and browse
 
 - Independently scrollable tag and vault-folder trees, photo counts, and expand/collapse-all controls.
-- Click a folder to show its thumbnails. The current folder stays highlighted in **Vault folders**. Right-click a folder and choose **Change folder color…** to color its icon or restore the theme default. **Include subfolders when browsing** chooses direct-folder photos only or a scrolling hierarchy with folder dividers.
+- Click a folder to show its thumbnails. The current folder stays highlighted in **Vault folders**. Right-click a folder to rename it, or choose **Change folder color…** to color its icon or restore the theme default. **Include subfolders when browsing** chooses direct-folder photos only or a scrolling hierarchy with folder dividers.
 - Cmd/Ctrl-click or Shift-click to select multiple photos. Drag them onto a tag to assign it to every selected photo.
 - Type to find existing tags. Right-click tags to rename or delete them across the collection. Select multiple tags with Cmd/Ctrl or Shift to delete them in one reviewed batch; including subtags is optional.
 - Filter by tag, folder, text, rating, color or pick label, date, camera, lens, format, orientation, GPS presence, or untagged photos. Save filters for reuse.
 - Resize thumbnails; double-click for preview, with a zoom slider and drag-to-pan.
 - Right-click photos for **Open With Explorer** (Finder on Mac), **Open With App**, **Add Tag**, **Rotate**, **Cut**, **Copy**, **Paste**, **Rename**, **Delete**, and export.
 
-Cut/Copy/Paste use the plugin’s internal clipboard. Paste destinations must be inside the selected photo collection. Copies get unique names. Rename retains the file extension and moves matching sidecars. Select one or more thumbnails, or open a photo in preview, and press **Delete** or **Backspace** to open the **Move to Trash** confirmation. Deleted photos go to the system Trash/Recycle Bin; restore there and refresh. Metadata Undo does not restore deleted files.
+When tagging a mixed selection in embedded mode, writable files receive the tags and a summary lists skipped formats such as NEF.
+
+Cut/Copy/Paste use the plugin’s internal clipboard. Paste destinations must be inside the selected photo collection. Copies get unique names. Rename retains the file extension and moves matching sidecars. Select one or more thumbnails, or open a photo in preview, and press **Delete** or **Backspace** to open the **Move to Trash** confirmation. Press the key again to confirm, or Escape to cancel. Deleted photos go to the system Trash/Recycle Bin; restore there and refresh. Metadata Undo does not restore deleted files.
 
 ## Keyboard controls
 

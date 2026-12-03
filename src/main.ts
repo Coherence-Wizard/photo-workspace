@@ -1,7 +1,7 @@
 import type { HelpSection } from './helper-help';
 import { registerAdvanced, advancedSettings } from './advanced';
 import { Plugin, PluginSettingTab, Setting, Modal, Notice, FileSystemAdapter, WorkspaceLeaf, TFolder, TFile, normalizePath, AbstractInputSuggest } from 'obsidian';
-import { join, dirname, basename, extname } from 'node:path';
+import { join, dirname, basename, extname, relative, isAbsolute, sep } from 'node:path';
 import { reconcileSavedRecipes } from './save-edits';
 import { ExportPhotos } from './export';
 import { trashPhotoFiles } from './system';
@@ -174,7 +174,7 @@ export default class PhotoWorkspace extends Plugin {
     this.emit('status');
     const connection = structuredClone(this.settings);
     const browser = this.activeBrowser;
-    const batch = crypto.randomUUID(), errors: { id: number; error: string }[] = [];
+    const batch = crypto.randomUUID(), errors: WriteResult['errors'] = [];
     let complete = 0;
     try {
       // Small batches expose progress and provide a cancellation boundary between groups.
@@ -184,16 +184,17 @@ export default class PhotoWorkspace extends Plugin {
         errors.push(...result.errors); complete += result.successes.length;
         for (const success of result.successes) browser?.updatePhoto(success.id, success.metadata);
       }
-      this.status = `${complete} saved · ${errors.length} failed${this.cancelled ? ' · batch cancelled' : ''} · metadata saved to files`;
+      const skipped = errors.filter(e => e.skipped).length;
+      this.status = [`${complete} saved`, skipped && `${skipped} unsupported (skipped)`, errors.length > skipped && `${errors.length - skipped} failed`, this.cancelled && 'batch cancelled'].filter(Boolean).join(' · ');
       new Notice(this.status, 7000);
-      if (errors.length) new MessageModal(this, 'Metadata results', errors.map(e => `Photo ${e.id}: ${e.error}`).join('\n\n')).open();
+      if (errors.length) new MessageModal(this, 'Metadata results', [this.status, ...errors.map(e => e.skipped ? e.error : `Photo ${e.id}: ${e.error}`)].join('\n\n')).open();
       if (tagChange && !errors.length && !this.cancelled && this.catalog) {
         const key = this.catalog.key;
         this.settings.customTags[key] = (this.settings.customTags[key] ?? []).flatMap(tag => (tagChange.fromTags ?? [tagChange.from]).some(from => tag === from || (tagChange.descendants && tag.startsWith(from + '/'))) ? (tagChange.to ? [tagChange.to + tag.slice(tagChange.from.length)] : []) : [tag]);
         await this.save();
       }
       this.catalog = await this.bridge.run<CatalogInfo>('catalog', { settings: connection }); this.emit('tags'); this.emit('selection');
-      if (browser?.mode === 'grid' && this.connectionKey() === this.connectionKey(connection)) await browser.reload(true);
+      if (browser?.mode === 'grid' && this.connectionKey() === this.connectionKey(connection)) await browser.reload(true, true);
     } catch (error) { this.fail(error); }
     finally {
       this.busy = false; this.emit('status');
@@ -228,6 +229,44 @@ export default class PhotoWorkspace extends Plugin {
       }).then(() => { if (clipboard.mode === 'move') this.clipboard = null; });
     }).open();
   }
+  renameFolder(folder: TFolder): void {
+    if (folder.isRoot()) return;
+    const original = folder.path;
+    new TextPrompt(this, 'Rename folder', 'Enter a new name for this folder.', folder.name, async input => {
+      const name = input.trim();
+      if (name === folder.name) return;
+      if (!name || /^[.]+$/.test(name) || /[\\/:*?"<>|\x00-\x1f]/.test(name)) { new Notice('Enter a folder name without special characters or path separators.'); return; }
+      const adapter = this.app.vault.adapter;
+      if (!(adapter instanceof FileSystemAdapter) || folder.path !== original || !folder.parent) return;
+      if (this.busy || this.scanning) { new Notice('Wait for the current photo operation to finish.'); return; }
+      const destination = normalizePath([folder.parent.isRoot() ? '' : folder.parent.path, name].filter(Boolean).join('/'));
+      const existing = this.app.vault.getAbstractFileByPath(destination);
+      if (existing && existing !== folder) { new Notice('That name is already in use.'); return; }
+      const source = join(adapter.getBasePath(), original), target = join(adapter.getBasePath(), destination);
+      const inside = (parent: string, path: string) => {
+        const rel = relative(parent, path);
+        return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
+      };
+      const root = this.settings.photoFolder;
+      if (root && inside(source, root)) { new Notice('This folder contains the configured photo collection. Rename it after choosing a different photo source in Settings.'); return; }
+      const indexed = !!root && inside(root, source);
+      this.busy = true;
+      try {
+        if (indexed) await this.bridge.run('prepare-folder-rename', { source, target });
+        await this.app.fileManager.renameFile(folder, destination);
+        if (indexed) await this.bridge.run('finish-folder-rename');
+        const update = (filters: { folderAbsolute?: string }) => {
+          if (filters.folderAbsolute && inside(source, filters.folderAbsolute)) filters.folderAbsolute = join(target, relative(source, filters.folderAbsolute));
+        };
+        for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPES.browser)) if (leaf.view instanceof BrowserView) update(leaf.view.filters);
+        for (const entry of this.settings.savedFilters) update(entry.filters);
+        await this.save();
+        if (indexed) this.catalog = await this.bridge.run<CatalogInfo>('catalog');
+        new Notice('Folder renamed.');
+      } catch (error) { this.fail(error); }
+      finally { this.busy = false; this.emit('catalog'); this.emit('filters'); }
+    }).open();
+  }
   renamePhoto(photo: Photo): void {
     if (!photo.path) return;
     const catalog = this.catalog?.key;
@@ -242,15 +281,41 @@ export default class PhotoWorkspace extends Plugin {
     const subject = review ? '“' + review.path + '” and its associated sidecars' : ids.length === 1 ? '1 photo and its associated sidecars' : ids.length + ' photos and their associated sidecars';
     new ConfirmAction(this, 'Delete photos', `Move ${subject} to the system Trash/Recycle Bin? Restore them there if needed.`, 'Move to Trash', () => {
       if (catalog !== this.catalog?.key) { new Notice('Collection changed. Reopen Delete.'); return; }
-      void this.fileBatch(ids, async (id, connection) => {
-        const paths = await this.bridge.run<string[]>('file-paths', { settings: connection, id });
-        if (review && paths[0] !== review.path) throw new Error('Photo moved. Reopen the comparison.');
-        await review?.verify();
-        await trashPhotoFiles(paths);
-        await this.bridge.run('file-deleted', { settings: connection, id });
-        review?.removed();
-      });
+      void this.trashSelected(ids, review).catch(error => this.fail(error));
     }).open();
+  }
+  private async trashSelected(ids: number[], review?: { path: string; verify: () => Promise<void>; removed: () => void }): Promise<void> {
+    if (this.busy || this.scanning) { new Notice('Wait for the current photo operation to finish.'); return; }
+    const settings = structuredClone(this.settings), errors: string[] = [];
+    let moved = 0, checked = 0;
+    const progress = () => { this.status = `Moving photos to Trash · ${checked} of ${ids.length} checked · ${moved} moved`; this.emit('status'); };
+    this.busy = true; this.cancelled = false; progress();
+    try {
+      for (let i = 0; i < ids.length && !this.cancelled; i += 32) {
+        const plan = await this.bridge.run<{ files: { id: number; paths: string[] }[]; errors: string[] }>('trash-plan', { settings, ids: ids.slice(i, i + 32) });
+        errors.push(...plan.errors); checked += plan.errors.length;
+        const files = [];
+        for (const { id, paths } of plan.files) {
+          if (this.cancelled) break;
+          try {
+            if (review && paths[0] !== review.path) throw new Error('Photo moved. Reopen the comparison.');
+            await review?.verify();
+            await trashPhotoFiles(paths);
+            files.push({ id, path: paths[0] }); moved++;
+          } catch (error) { errors.push(`${paths[0]}: ${String(error)}`); }
+          checked++; progress();
+        }
+        if (files.length) {
+          const result = await this.bridge.run<{ errors: string[] }>('trash-record', { settings, files });
+          errors.push(...result.errors);
+          if (!result.errors.length) review?.removed();
+        }
+      }
+      this.catalog = await this.bridge.run<CatalogInfo>('catalog', { settings });
+    } finally { this.busy = false; this.emit('catalog'); this.emit('status'); }
+    this.status = `${moved} moved to Trash${this.cancelled ? ' · cancelled' : ''}${errors.length ? ' · ' + errors.length + ' warnings' : ''}`;
+    this.emit('status'); new Notice(this.status);
+    if (errors.length) new MessageModal(this, 'Trash results', [this.status, ...errors].join('\n\n')).open();
   }
   private async fileBatch(ids: number[], action: (id: number, connection: Settings) => Promise<unknown>): Promise<void> {
     if (this.busy) { new Notice('Wait for the current operation to finish.'); return; }
@@ -291,7 +356,18 @@ export default class PhotoWorkspace extends Plugin {
 
 class ConfirmAction extends Modal {
   constructor(plugin: PhotoWorkspace, private heading: string, private message: string, private actionLabel: string, private action: () => void) { super(plugin.app); }
-  onOpen(): void { this.titleEl.setText(this.heading); this.contentEl.createEl('p', { text: this.message }); new Setting(this.contentEl).addButton(b => b.setButtonText('Cancel').onClick(() => this.close())).addButton(b => b.setButtonText(this.actionLabel).setWarning().onClick(() => { this.close(); this.action(); })); }
+  onOpen(): void {
+    this.titleEl.setText(this.heading);
+    this.contentEl.createEl('p', { text: this.message + ' Press Delete again to confirm, or Escape to cancel.' });
+    let confirmed = false;
+    const confirm = () => { if (!confirmed) { confirmed = true; this.close(); this.action(); } };
+    for (const key of ['Delete', 'Backspace']) this.scope.register([], key, event => {
+      if (!event.repeat && !event.isComposing) confirm();
+      return false;
+    });
+    new Setting(this.contentEl).addButton(b => b.setButtonText('Cancel').onClick(() => this.close()))
+      .addButton(b => b.setButtonText(this.actionLabel).setWarning().onClick(confirm));
+  }
 }
 class TagSuggestions extends AbstractInputSuggest<string> {
   constructor(private plugin: PhotoWorkspace, input: HTMLInputElement, private choose: (tag: string) => void) { super(plugin.app, input); this.limit = 30; }

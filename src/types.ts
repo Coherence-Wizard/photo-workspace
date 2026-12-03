@@ -57,7 +57,7 @@ export const DEFAULT_SETTINGS: Settings = {
   savedFilters: [], recipes: {}, exportFolder: 'Photo exports', customTags: {},
 };
 export type MetadataPatch = Partial<Pick<Photo, 'rating' | 'color' | 'pick' | 'title' | 'caption'>> & { addTags?: string[]; removeTags?: string[] };
-export interface WriteResult { successes: { id: number; metadata: MetadataPatch & { tags: string[] }; operation: string }[]; errors: { id: number; error: string }[]; }
+export interface WriteResult { successes: { id: number; metadata: MetadataPatch & { tags: string[] }; operation: string }[]; errors: { id: number; error: string; skipped?: boolean }[]; }
 export const freshRecipe = (): Recipe => structuredClone(DEFAULT_RECIPE);
 
 export function toggleSelection<T>(selection: Set<T>, ids: T[], id: T, anchor: T | null, range: boolean, additive: boolean): Set<T> {

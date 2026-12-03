@@ -326,6 +326,59 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(renamed.read_bytes(), before)
         self.assertEqual(list(renamed.parent.glob('*.xmp')), [])
 
+    def test_mixed_embedded_batch_skips_nef_and_tags_both_pngs(self):
+        self.settings['writeMode'] = 'embedded'
+        source = self.directory / 'Collection/Landscape-02.png'
+        nef = source.with_suffix('.NEF')
+        source.rename(nef)
+        with closing(sqlite3.connect(self.settings['databasePath'])) as db, db:
+            db.execute('UPDATE Images SET name=? WHERE id=2', (nef.name,))
+        before = nef.read_bytes()
+        result = self.write({'addTags': ['Batch/Keep']}, ids=[1, 2, 3])
+        self.assertEqual([r['id'] for r in result['successes']], [1, 3])
+        self.assertTrue(result['errors'][0]['skipped'])
+        self.assertIn(nef.name, result['errors'][0]['error'])
+        for iid in (1, 3):
+            dest = self.call('photo', id=iid)['path']
+            self.assertIn('Batch/Keep', bridge.exif(self.require_exiftool(), ['-TagsList', dest]))
+        self.assertEqual(nef.read_bytes(), before)
+        self.assertFalse(Path(str(nef) + '.xmp').exists())
+
+    def test_folder_rename_recovers_nested_ids_and_tag_undo(self):
+        root = self.directory / 'Collection'
+        source, target = root / 'Old', root / 'New'
+        nested = source / 'Child'
+        nested.mkdir(parents=True)
+        file = nested / 'Test.png'
+        (root/'Landscape-01.png').rename(file)
+        self.call('scan')
+        iid = self.call('query', filters={'folderAbsolute': str(source), 'folderRecursive': True})['photos'][0]['id']
+        self.settings['writeMode'] = 'embedded'
+        before = file.read_bytes()
+        self.assertFalse(self.write({'addTags': ['Keep']}, [iid])['errors'])
+        self.call('prepare-folder-rename', source=str(source), target=str(target))
+        source.rename(target)
+        self.call('scan')  # Recover an interruption between Obsidian's rename and index update.
+        renamed = target/'Child'/'Test.png'
+        self.assertEqual(Path(self.call('photo', id=iid)['path']), renamed.resolve())
+        self.assertEqual(self.call('undo')['restored'], 1)
+        self.assertEqual(renamed.read_bytes(), before)
+
+    def test_bulk_trash_across_folders_refreshes_without_a_scan(self):
+        root = self.directory / 'Collection'
+        nested = root/'Other'; nested.mkdir()
+        self.call('file-operation', id=2, operation='move', destination=str(nested/'B.png'))
+        plan = self.call('trash-plan', ids=[1, 2])
+        self.assertEqual(plan['errors'], [])
+        entries = []
+        for item in plan['files']:
+            path = Path(item['paths'][0])
+            path.rename(self.directory / path.name)
+            entries.append({'id': item['id'], 'path': str(path)})
+        self.assertEqual(self.call('trash-record', files=entries)['errors'], [])
+        self.assertEqual(self.call('catalog')['count'], 2)
+        self.assertEqual({p['id'] for p in self.call('query', filters={})['photos']}, {3, 4})
+
     def test_pending_sidecar_cannot_be_silently_replaced_by_embedded_state(self):
         self.write({'rating': 4})
         self.settings['writeMode'] = 'embedded'

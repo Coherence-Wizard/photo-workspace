@@ -253,6 +253,10 @@ def folder_request(request, scan=False):
     return {**request, 'settings': settings, 'indexPath': str(db), 'scanReport': report}
 
 
+class UnsupportedEmbeddedFormat(ValueError):
+    pass
+
+
 class Catalog:
     def __init__(self, request):
         self.request = request
@@ -551,10 +555,10 @@ class Catalog:
                     raise ValueError('Tags must have nonempty hierarchy components and cannot contain | or newlines.')
         photo = self.photo(image_id)
         source = Path(self.path(photo, require=True))
-        tool = exiftool_path(self.settings.get('exiftoolPath', ''))
         embedded = self.settings.get('writeMode', 'embedded') == 'embedded'
         if embedded and source.suffix.lower() not in ['.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp']:
-            raise ValueError('This format does not support embedded writes in Coherence Photo. JPEG, PNG, TIFF and WebP are supported. No file was changed and no sidecar was created. You can explicitly select sidecar mode for other formats.')
+            raise UnsupportedEmbeddedFormat(f'{source.name} — embedded metadata is unavailable for {source.suffix.upper().lstrip(".")} files; no sidecar was created.')
+        tool = exiftool_path(self.settings.get('exiftoolPath', ''))
         target = source if embedded else self.sidecar(source)
         if target.is_symlink():
             raise ValueError('Metadata writes through a sidecar symlink are not supported.')
@@ -706,7 +710,80 @@ class Catalog:
                 record['status'] = 'aborted'; atomic_json(record_path, record)
             raise
 
+    def prepare_folder_rename(self, source, target):
+        self.finish_folder_rename()
+        root = self.root_path(self.roots[0])
+        source, target = Path(source), Path(target)
+        source, target = source.parent.resolve() / source.name, target.parent.resolve() / target.name
+        if (not source.is_dir() or source.is_symlink() or source.resolve() == root or
+                not source.resolve().is_relative_to(root) or source.parent != target.parent):
+            raise ValueError('Choose a folder inside the photo collection.')
+        if target.exists() and not source.samefile(target):
+            raise ValueError('A folder or file already uses that name.')
+        # Avoid joining two unrelated photo histories when a former path is reused.
+        prefix = target.relative_to(root).as_posix() + '/'
+        if self.conn.execute('SELECT 1 FROM FolderFiles WHERE substr(path,1,?)=? LIMIT 1', (len(prefix), prefix)).fetchone():
+            raise ValueError('This folder name already has indexed photos. Choose another name.')
+        atomic_json(self.data / 'folder-rename.json', {'source': str(source), 'target': str(target)})
+
+    def finish_folder_rename(self):
+        marker = self.data / 'folder-rename.json'
+        if not marker.exists(): return
+        operation = json.loads(marker.read_text('utf-8'))
+        old, new = Path(operation['source']), Path(operation['target'])
+        # Obsidian performs the actual rename. Compare exact directory entries for case-only renames.
+        names = {entry.name for entry in new.parent.iterdir()}
+        if old.name in names and new.name not in names:
+            marker.unlink()
+            return
+        if old.name in names or new.name not in names or not new.is_dir():
+            raise ValueError('Cannot reconcile the renamed folder. Check both folder names and scan again.')
+        root = self.root_path(self.roots[0])
+        old_rel, new_rel = old.relative_to(root).as_posix(), new.relative_to(root).as_posix()
+        with closing(sqlite3.connect(self.db, timeout=30)) as db, db:
+            src, dst = '/' + old_rel, '/' + new_rel
+            for aid, path in db.execute('SELECT id,relativePath FROM Albums WHERE relativePath=? OR substr(relativePath,1,?)=?',
+                                        (src, len(src)+1, src+'/')).fetchall():
+                target = dst + path[len(src):]
+                existing = db.execute('SELECT id FROM Albums WHERE relativePath=?', (target,)).fetchone()
+                if existing:
+                    db.execute('UPDATE Images SET album=? WHERE album=?', (existing[0], aid))
+                    db.execute('DELETE FROM Albums WHERE id=?', (aid,))
+                else:
+                    db.execute('UPDATE Albums SET relativePath=? WHERE id=?', (target, aid))
+            db.execute('UPDATE FolderFiles SET path=? || substr(path,?) WHERE substr(path,1,?)=?',
+                       (new_rel, len(old_rel)+1, len(old_rel)+1, old_rel+'/'))
+
+        def relocated(value):
+            if isinstance(value, str) and Path(value).is_relative_to(old):
+                return str(new / Path(value).relative_to(old))
+            return value
+
+        def rewrite(record):
+            for key in ['source', 'target']:
+                if key in record: record[key] = relocated(record[key])
+            if record.get('beforePending'): rewrite(record['beforePending'])
+
+        for path in journal_paths(self.journal):
+            record = json.loads(path.read_text('utf-8'))
+            if any(relocated(record.get(k)) != record.get(k) for k in ('source', 'target')):
+                rewrite(record)
+                atomic_json(path, record)
+        for state in self.pending.values(): rewrite(state)
+        atomic_json(self.state_path, self.pending)
+        for path in (self.locations_path, self.trash_paths):
+            if path.exists():
+                values = json.loads(path.read_text('utf-8'))
+                atomic_json(path, {iid: relocated(value) for iid, value in values.items()})
+        analysis = self.data / 'analysis-v1.sqlite'
+        if analysis.exists():
+            with closing(sqlite3.connect(analysis, timeout=30)) as db, db:
+                db.execute('UPDATE items SET path=? || substr(path,?) WHERE substr(path,1,?)=?',
+                           (str(new), len(str(old))+1, len(str(old))+1, str(old)+os.sep))
+        marker.unlink()
+
     def recover_file_operations(self):
+        self.finish_folder_rename()
         for path in journal_paths(self.data / 'file-operations'):
             record = json.loads(path.read_text('utf-8'))
             if record['status'] != 'prepared' or record['operation'] != 'move': continue
@@ -890,22 +967,45 @@ def dispatch(request):
             cat.recover_file_operations()
             cat.recover()
             return {'pendingCount': len(cat.pending)}
+        if action == 'prepare-folder-rename':
+            cat.prepare_folder_rename(request['source'], request['target'])
+            return {}
+        if action == 'finish-folder-rename':
+            cat.finish_folder_rename()
+            return {}
         if action == 'file-operation':
             operation = request['operation']
             if operation not in ['copy', 'move']: raise ValueError('Invalid file action')
             return cat.file_operation(int(request['id']), operation, request['destination'])
         if action == 'file-paths':
             return [str(p) for p in cat.related_files(cat.photo(request['id']))]
-        if action == 'file-deleted':
-            iid = int(request['id'])
-            photo = cat.photo(iid)
-            if Path(cat.path(photo)).exists(): raise ValueError('The photo is still present; it was not removed from the collection.')
-            trashed = json.loads(cat.trash_paths.read_text()) if cat.trash_paths.exists() else {}
-            trashed[str(iid)] = cat.path(photo)
+        if action == 'trash-plan':
+            files, errors = [], []
+            for iid in request['ids']:
+                try:
+                    paths = cat.related_files(cat.photo(iid))
+                    files.append({'id': iid, 'paths': [str(p) for p in paths]})
+                except (ValueError, OSError) as error:
+                    errors.append(f'Photo {iid}: {error}')
+            return {'files': files, 'errors': errors}
+        if action in ('file-deleted', 'trash-record'):
+            entries = request['files'] if action == 'trash-record' else [{'id': request['id']}]
+            trashed = json.loads(cat.trash_paths.read_text('utf-8')) if cat.trash_paths.exists() else {}
+            errors = []
+            for entry in entries:
+                iid = int(entry['id'])
+                try:
+                    path = cat.path(cat.photo(iid))
+                    if entry.get('path', path) != path or Path(path).exists():
+                        raise ValueError('The photo location changed. Refresh the catalog.')
+                    trashed[str(iid)] = path
+                    cat.locations[str(iid)] = None
+                except (ValueError, OSError) as error:
+                    if action == 'file-deleted': raise
+                    errors.append(f'Photo {iid}: {error}')
             atomic_json(cat.trash_paths, trashed)
-            cat.locations[str(iid)] = None
             atomic_json(cat.locations_path, cat.locations)
-            return {'removed': iid}
+            return {'errors': errors} if action == 'trash-record' else {'removed': iid}
         if action == 'tag-ids':
             tags = request.get('tags', [request.get('tag')])
             if not isinstance(tags, list) or not tags or any(not isinstance(tag, str) or not tag for tag in tags):
@@ -936,6 +1036,8 @@ def dispatch(request):
                             continue
                         patch = {'removeTags': matches, 'addTags': [new + tag[len(old):] for tag in matches] if new else []}
                     successes.append(cat.write(int(image_id), patch, request['batch']))
+                except UnsupportedEmbeddedFormat as error:
+                    errors.append({'id': image_id, 'error': str(error), 'skipped': True})
                 except Exception as error:
                     errors.append({'id': image_id, 'error': str(error)})
             return {'successes': successes, 'errors': errors}

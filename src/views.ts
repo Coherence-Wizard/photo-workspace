@@ -45,9 +45,9 @@ export class TagsView extends PhotoView {
     this.listen('filters', () => this.syncFolderHighlight());
     this.listen('browser-folder', () => this.syncFolderHighlight());
     this.listen('folder-colors', () => this.render());
-    this.registerEvent(this.app.vault.on('create', () => this.render()));
-    this.registerEvent(this.app.vault.on('delete', () => this.render()));
-    this.registerEvent(this.app.vault.on('rename', () => this.render()));
+    this.registerEvent(this.app.vault.on('create', file => { if (file instanceof TFolder || (file instanceof TFile && file.extension === 'md')) this.render(); }));
+    this.registerEvent(this.app.vault.on('delete', file => { if (file instanceof TFolder || (file instanceof TFile && file.extension === 'md')) this.render(); }));
+    this.registerEvent(this.app.vault.on('rename', file => { if (file instanceof TFolder || (file instanceof TFile && file.extension === 'md')) this.render(); }));
     this.render();
   }
   render(): void {
@@ -163,6 +163,10 @@ export class TagsView extends PhotoView {
         event.preventDefault();
         const menu = new Menu().addItem(i => i.setTitle('Change folder color…').setIcon('palette')
           .onClick(() => new FolderColorPicker(this.plugin, path, name).open()));
+        if (path) menu.addItem(i => i.setTitle('Rename folder…').setIcon('pencil').onClick(() => {
+          const folder = this.app.vault.getFolderByPath(path);
+          if (folder) this.plugin.renameFolder(folder);
+        }));
         if (adapter instanceof FileSystemAdapter) menu.addItem(i => i.setTitle('Paste').setIcon('clipboard-paste')
           .setDisabled(!this.plugin.clipboard).onClick(() => this.plugin.pastePhotos(join(adapter.getBasePath(), path))));
         menu.showAtMouseEvent(event);
@@ -405,9 +409,9 @@ export class BrowserView extends PhotoView {
     this.footer.createSpan({ cls: 'pw-status', text: this.plugin.status });
     if (this.plugin.busy) button(this.footer, 'Cancel batch', () => { this.plugin.cancelled = true; });
   }
-  async reload(preserveSelection = false): Promise<void> {
+  async reload(preserveSelection = false, duringWrite = false): Promise<void> {
     if (this.plugin.activeBrowser === this) this.plugin.emit('browser-folder');
-    if (this.plugin.busy) return;
+    if (this.plugin.busy && !duringWrite) return;
     this.pageObserver?.disconnect();
     this.cancelDrag?.();
     const restoreFocus = this.contentEl.contains(this.contentEl.ownerDocument.activeElement);
