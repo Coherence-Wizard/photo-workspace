@@ -434,6 +434,8 @@ export class BrowserView extends PhotoView {
   }
   private async loadMore(token = this.requestId, first = false): Promise<void> {
     if (this.loading) return; this.loading = true;
+    const next = this.grid.querySelector<HTMLButtonElement>('.pw-load-more');
+    if (next) { next.disabled = true; next.setText('Loading next 120 photos…'); }
     try {
       // A visible photo may no longer match its filter after tagging. Continue past
       // the displayed IDs so it doesn't displace an unseen match on the next page.
@@ -446,14 +448,19 @@ export class BrowserView extends PhotoView {
       this.renderGrid(first);
       if (!this.photos.length) empty(this.grid, 'No matching photos', 'Adjust the filters or choose another collection.');
       this.renderFooter();
-    } catch (error) { if (token === this.requestId) { this.grid.empty(); empty(this.grid, 'Could not load photos', String(error)); this.plugin.fail(error); } }
-    finally { if (token === this.requestId) { this.loading = false; this.observeNextPage(); } }
+    } catch (error) {
+      if (token === this.requestId) {
+        if (next?.isConnected) { next.disabled = false; next.setText('Retry loading photos'); }
+        else { this.grid.empty(); empty(this.grid, 'Could not load photos', String(error)); }
+        this.plugin.fail(error);
+      }
+    } finally { if (token === this.requestId) this.loading = false; }
   }
   private observeNextPage(): void {
     this.pageObserver?.disconnect();
     const next = this.grid.querySelector('.pw-load-more');
     if (!next || this.mode !== 'grid') return;
-    this.pageObserver = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting) && !this.loading && this.mode === 'grid') void this.loadMore(); }, { root: this.grid, rootMargin: '300px' });
+    this.pageObserver = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting) && !this.loading && this.mode === 'grid') void this.loadMore(); }, { root: this.grid, rootMargin: '0px 0px 900px 0px' });
     this.pageObserver.observe(next);
   }
   private renderGrid(reset = false): void {
@@ -545,6 +552,7 @@ export class BrowserView extends PhotoView {
     }
     if (this.hasMore) button(this.grid, 'Load next 120 photos', () => { void this.loadMore(); }).addClass('pw-load-more');
     this.selectionChanged(false);
+    this.observeNextPage();
   }
   refreshEditedThumbnails(): void { if (this.mode !== 'grid') return; const scroll = this.grid.scrollTop; this.renderGrid(true); this.grid.scrollTop = scroll; }
   selectionChanged(emit = true): void {
@@ -582,7 +590,7 @@ export class BrowserView extends PhotoView {
     if (this.recipeTimer) { clearTimeout(this.recipeTimer); this.recipeTimer = null; }
     if (this.current) void this.plugin.saveRecipe(this.current.id, this.recipe, this.recipeCatalog);
     this.previewId++; this.mode = 'grid'; this.bitmap?.close(); this.bitmap = null; this.preview.empty(); this.preview.hidden = true; this.grid.hidden = false;
-    this.refreshEditedThumbnails(); this.grid.scrollTop = this.scrollTop; this.renderToolbar(); this.selectionChanged(); this.observeNextPage();
+    this.refreshEditedThumbnails(); this.grid.scrollTop = this.scrollTop; this.renderToolbar(); this.selectionChanged();
   }
   async navigate(delta: number, range = false): Promise<void> {
     if (this.navigating || this.plugin.busy) return;

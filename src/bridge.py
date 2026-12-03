@@ -166,6 +166,7 @@ def folder_request(request, scan=False):
             CREATE TABLE IF NOT EXISTS Tags (id INTEGER PRIMARY KEY,pid INTEGER,name TEXT,UNIQUE(pid,name));
             CREATE TABLE IF NOT EXISTS ImageTags (imageid INTEGER,tagid INTEGER,UNIQUE(imageid,tagid));
             CREATE TABLE IF NOT EXISTS FolderFiles (path TEXT PRIMARY KEY,imageid INTEGER,stamp TEXT);
+            CREATE INDEX IF NOT EXISTS images_by_album ON Images(album);
             CREATE INDEX IF NOT EXISTS tags_by_image ON ImageTags(imageid);
             CREATE INDEX IF NOT EXISTS comments_by_image ON ImageComments(imageid);
             ''')
@@ -412,16 +413,32 @@ class Catalog:
             if filters.get(key) not in (None, ''):
                 conditions.append(column + '=?')
                 params.append(int(filters[key]))
+        group = ''
         if filters.get('folderAbsolute'):
             folder = os.path.normcase(str(Path(filters['folderAbsolute']).resolve()))
             prefix = folder.rstrip(os.sep) + os.sep
-            self.conn.create_function('photo_folder', 3, self.photo_folder)
-            if filters.get('folderRecursive', True):
-                conditions.append('(photo_folder(rootId,relativePath,id)=? OR substr(photo_folder(rootId,relativePath,id),1,?)=?)')
-                params.extend([folder, len(prefix), prefix])
-            else:
-                conditions.append('photo_folder(rootId,relativePath,id)=?')
-                params.append(folder)
+            recursive = filters.get('folderRecursive', True)
+            def matches(path):
+                return path == folder or (recursive and path.startswith(prefix))
+
+            # Resolve folder membership and depth-first order once per album.
+            albums = {aid: self.photo_folder(root, rel, None) for aid, root, rel in
+                      self.conn.execute('SELECT id,albumRoot,relativePath FROM Albums')}
+            overrides = {int(iid): os.path.normcase(os.path.dirname(os.path.abspath(path)))
+                         for iid, path in self.locations.items() if path}
+            scope = 'albumId IN (SELECT value FROM json_each(?))'
+            params.append(json.dumps([aid for aid, path in albums.items() if matches(path)]))
+            if overrides:
+                scope = '(' + scope + ' AND id NOT IN (SELECT value FROM json_each(?)) OR id IN (SELECT value FROM json_each(?)))'
+                params.extend([json.dumps(list(overrides)), json.dumps([iid for iid, path in overrides.items() if matches(path)])])
+            conditions.append(scope)
+            if filters.get('groupFolders'):
+                folders = sorted(set(albums.values()) | set(overrides.values()), key=lambda p: (p.casefold().split(os.sep), p))
+                ranks = {path: rank for rank, path in enumerate(folders)}
+                album_rank = {aid: ranks[path] for aid, path in albums.items()}
+                moved_rank = {iid: ranks[path] for iid, path in overrides.items()}
+                self.conn.create_function('folder_rank', 2, lambda album, iid: moved_rank.get(iid, album_rank[album]))
+                group = 'folder_rank(albumId,id) ASC,'
         if filters.get('folderPath') is not None:
             folder = filters['folderPath'].rstrip('/')
             if filters.get('folderRecursive', True):
@@ -485,16 +502,15 @@ class Catalog:
         where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
         limit = min(300, max(1, int(filters.get('limit', 120))))
         offset = max(0, int(filters.get('offset', 0)))
-        group = ''
-        if filters.get('folderAbsolute') and filters.get('groupFolders'):
-            def compare_folders(a, b):
-                left, right = a.casefold().split(os.sep), b.casefold().split(os.sep)
-                return (left > right) - (left < right) or (a > b) - (a < b)
-            self.conn.create_collation('PW_FOLDER', compare_folders)
-            group = 'photo_folder(rootId,relativePath,id) COLLATE PW_FOLDER ASC,'
-        query = 'SELECT * FROM (' + self.base_sql() + ') b' + where + f' ORDER BY {group}{sort} {direction},id {direction} LIMIT ? OFFSET ?'
-        rows = self.conn.execute(query, [*params, limit + 1, offset]).fetchall()
-        return {'photos': self.decorate(rows[:limit]), 'hasMore': len(rows) > limit, 'offset': offset}
+        # Page IDs first. Fetch comments, tags and detailed metadata only for the
+        # returned photos, instead of fetching them while sorting all candidates.
+        base = self.base_sql()
+        query = 'SELECT id FROM (' + base + ') b' + where + f' ORDER BY {group}{sort} {direction},id {direction} LIMIT ? OFFSET ?'
+        ids = [r[0] for r in self.conn.execute(query, [*params, limit + 1, offset])]
+        page = ids[:limit]
+        rows = self.conn.execute('SELECT * FROM (' + base + ') WHERE id IN (SELECT value FROM json_each(?))', (json.dumps(page),))
+        by_id = {row['id']: row for row in rows}
+        return {'photos': self.decorate([by_id[iid] for iid in page if iid in by_id]), 'hasMore': len(ids) > limit, 'offset': offset}
 
     def catalog(self):
         roots = []
