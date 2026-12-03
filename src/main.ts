@@ -194,7 +194,6 @@ export default class PhotoWorkspace extends Plugin {
         await this.save();
       }
       this.catalog = await this.bridge.run<CatalogInfo>('catalog', { settings: connection }); this.emit('tags'); this.emit('selection');
-      if (browser?.mode === 'grid' && this.connectionKey() === this.connectionKey(connection)) await browser.reload(true, true);
     } catch (error) { this.fail(error); }
     finally {
       this.busy = false; this.emit('status');

@@ -364,6 +364,15 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(self.call('undo')['restored'], 1)
         self.assertEqual(renamed.read_bytes(), before)
 
+    def test_next_grid_page_after_editing_a_filtered_photo(self):
+        self.write({'rating': 5}, ids=[1, 2, 3])
+        filters = {'rating': '5', 'sort': 'name', 'ascending': True, 'limit': 1}
+        first = self.call('query', filters=filters)['photos'][0]['id']
+        self.write({'rating': 4}, ids=[first])
+        second = self.call('query', filters=filters, excludeIds=[first])['photos'][0]['id']
+        third = self.call('query', filters=filters, excludeIds=[first, second])['photos'][0]['id']
+        self.assertEqual([first, second, third], [1, 2, 3])
+
     def test_bulk_trash_across_folders_refreshes_without_a_scan(self):
         root = self.directory / 'Collection'
         nested = root/'Other'; nested.mkdir()

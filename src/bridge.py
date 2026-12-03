@@ -403,8 +403,11 @@ class Catalog:
         root = self._folder_roots.get(root_id)
         return os.path.normcase(os.path.abspath(os.path.join(str(root), relative.replace('\\', '/').lstrip('/')))) if root else ''
 
-    def query(self, filters):
+    def query(self, filters, exclude_ids=None):
         conditions, params = [], []
+        if exclude_ids:
+            conditions.append('id NOT IN (SELECT value FROM json_each(?))')
+            params.append(json.dumps(exclude_ids))
         for key, column in [('rootId', 'rootId'), ('albumId', 'albumId')]:
             if filters.get(key) not in (None, ''):
                 conditions.append(column + '=?')
@@ -960,7 +963,7 @@ def dispatch(request):
             if request.get('scanReport') is not None: result['scanReport'] = request['scanReport']
             return result
         if action == 'query':
-            return cat.query(request.get('filters', {}))
+            return cat.query(request.get('filters', {}), request.get('excludeIds'))
         if action == 'photo':
             return cat.photo(request['id'])
         if action == 'recover':

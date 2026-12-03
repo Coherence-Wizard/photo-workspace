@@ -409,9 +409,9 @@ export class BrowserView extends PhotoView {
     this.footer.createSpan({ cls: 'pw-status', text: this.plugin.status });
     if (this.plugin.busy) button(this.footer, 'Cancel batch', () => { this.plugin.cancelled = true; });
   }
-  async reload(preserveSelection = false, duringWrite = false): Promise<void> {
+  async reload(preserveSelection = false): Promise<void> {
     if (this.plugin.activeBrowser === this) this.plugin.emit('browser-folder');
-    if (this.plugin.busy && !duringWrite) return;
+    if (this.plugin.busy) return;
     this.pageObserver?.disconnect();
     this.cancelDrag?.();
     const restoreFocus = this.contentEl.contains(this.contentEl.ownerDocument.activeElement);
@@ -435,7 +435,11 @@ export class BrowserView extends PhotoView {
   private async loadMore(token = this.requestId, first = false): Promise<void> {
     if (this.loading) return; this.loading = true;
     try {
-      const page = await this.plugin.bridge.run<{ photos: Photo[]; hasMore: boolean }>('query', { filters: { ...this.filters, offset: this.photos.length, limit: 120 } });
+      // A visible photo may no longer match its filter after tagging. Continue past
+      // the displayed IDs so it doesn't displace an unseen match on the next page.
+      const page = await this.plugin.bridge.run<{ photos: Photo[]; hasMore: boolean }>('query', {
+        filters: { ...this.filters, offset: 0, limit: 120 }, excludeIds: this.photos.map(photo => photo.id),
+      });
       if (token !== this.requestId) return;
       if (first) this.grid.empty();
       this.photos.push(...page.photos); this.hasMore = page.hasMore;
