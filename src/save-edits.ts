@@ -30,6 +30,7 @@ export async function reconcileSavedRecipes(plugin: PhotoWorkspace): Promise<voi
 }
 
 export async function saveEdits(plugin: PhotoWorkspace, browser: BrowserView): Promise<void> {
+  if (plugin.online === false) { new Notice('Connect the photo drive to save edits.'); return; }
   if (plugin.busy || plugin.scanning || !plugin.catalog) return;
   const preview = browser.mode === 'preview', current = preview ? browser.current : null;
   const filters = preview ? null : folderSaveFilters(browser.filters);

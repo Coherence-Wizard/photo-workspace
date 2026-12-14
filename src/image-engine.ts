@@ -1,6 +1,7 @@
 import { readFile, stat } from 'node:fs/promises';
 import { extname } from 'node:path';
 import type { Bridge } from './bridge';
+import { cachedThumbnail, storeThumbnail, thumbnailKey } from './thumbnail-store';
 import type { Photo, Recipe } from './types';
 
 const clamp = (x: number, low = 0, high = 255): number => Math.min(high, Math.max(low, x));
@@ -56,6 +57,7 @@ export function constrainCrop(x: number, y: number, width: number, height: numbe
 }
 
 export async function decodePhoto(photo: Photo, bridge: Bridge): Promise<{ bitmap: ImageBitmap; embeddedPreview: boolean }> {
+  if (bridge.online === false) throw new Error('Connect the photo drive to view originals.');
   if (!photo.path) throw new Error('Choose an available photo folder in settings.');
   const ext = extname(photo.path).toLowerCase();
   if (['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif'].includes(ext)) {
@@ -96,13 +98,12 @@ export function renderPhoto(bitmap: ImageBitmap, recipe: Recipe, maxEdge = 1800)
 export class ThumbnailCache {
   private entries = new Map<string, string>();
   private pending = new Map<string, Promise<string>>();
-  private active = 0;
-  private queue: (() => void)[] = [];
   private disposed = false;
-  constructor(private bridge: Bridge, private recipeFor: (photo: Photo) => Recipe | undefined = () => undefined) {}
+  constructor(private bridge: Bridge, private recipeFor: (photo: Photo) => Recipe | undefined = () => undefined,
+    private cacheOnDisk = () => true) {}
   async get(photo: Photo): Promise<string> {
     const recipe = this.recipeFor(photo);
-    const key = (photo.path ?? String(photo.id)) + ':' + JSON.stringify(recipe ?? null);
+    const key = thumbnailKey(photo.path ?? String(photo.id), photo.thumbnailRevision ?? '', JSON.stringify(recipe ?? null));
     const cached = this.entries.get(key);
     if (cached) { this.entries.delete(key); this.entries.set(key, cached); return cached; }
     if (this.pending.has(key)) return this.pending.get(key)!;
@@ -111,21 +112,58 @@ export class ThumbnailCache {
     try { return await task; } finally { this.pending.delete(key); }
   }
   private async load(photo: Photo, key: string, recipe?: Recipe): Promise<string> {
-    if (this.active >= 3) await new Promise<void>(resolve => this.queue.push(resolve));
-    this.active++;
+    const persist = !!photo.thumbnailRevision && this.cacheOnDisk();
+    let blob = persist ? await cachedThumbnail(this.bridge.dataDir, key) : undefined;
+    if (this.disposed) throw new Error('View closed');
+    if (!blob && persist && this.bridge.previousCache) {
+      blob = await cachedThumbnail(this.bridge.previousCache, key);
+      if (blob && this.cacheOnDisk()) void storeThumbnail(this.bridge.dataDir, key, blob).catch(() => {});
+    }
+    if (!blob) {
+      if (this.bridge.online === false) throw new Error('Thumbnail unavailable offline.');
+      blob = await this.generate(photo, recipe);
+      if (this.disposed) throw new Error('View closed');
+      if (persist && this.cacheOnDisk()) void storeThumbnail(this.bridge.dataDir, key, blob).catch(() => {});
+    }
+    const url = URL.createObjectURL(blob);
+    this.entries.set(key, url);
+    if (this.entries.size > 400) {
+      const oldest = this.entries.keys().next().value!;
+      URL.revokeObjectURL(this.entries.get(oldest)!);
+      this.entries.delete(oldest);
+    }
+    return url;
+  }
+  private async generate(photo: Photo, recipe?: Recipe): Promise<Blob> {
+    // Use the OS photo thumbnail service when available. Full-size preview and
+    // edited thumbnails retain the original image pipeline.
+    if (!recipe && photo.path && /\.jpe?g$/i.test(photo.path) && ['darwin', 'win32'].includes(process.platform)) {
+      try {
+        const edge = process.platform === 'darwin' ? Math.round(480 / Math.max(1, window.devicePixelRatio)) : 480;
+        const image = await require('electron').nativeImage.createThumbnailFromPath(photo.path, { width: edge, height: edge });
+        if (!image.isEmpty()) {
+          let jpeg = image.toJPEG(80);
+          if (jpeg.length > 128 * 1024) jpeg = image.toJPEG(55);
+          return new Blob([new Uint8Array(jpeg)], {type: 'image/jpeg'});
+        }
+      } catch { /* Fall back when the OS cannot supply a thumbnail. */ }
+    }
+    const { bitmap } = await decodePhoto(photo, this.bridge);
+    let canvas: HTMLCanvasElement;
     try {
-      if (this.disposed) throw new Error('View closed');
-      const { bitmap } = await decodePhoto(photo, this.bridge);
-      const canvas = recipe ? renderPhoto(bitmap, recipe, 600) : document.createElement('canvas');
-      if (!recipe) { const scale = Math.min(1, 600 / Math.max(bitmap.width, bitmap.height)); canvas.width = Math.max(1, Math.round(bitmap.width * scale)); canvas.height = Math.max(1, Math.round(bitmap.height * scale)); canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width, canvas.height); }
-      bitmap.close();
-      const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(value => value ? resolve(value) : reject(new Error('Thumbnail encoding failed')), 'image/jpeg', .8));
-      canvas.width = canvas.height = 1;
-      if (this.disposed) throw new Error('View closed');
-      const url = URL.createObjectURL(blob); this.entries.set(key, url);
-      while (this.entries.size > 400) { const oldest = this.entries.keys().next().value!; URL.revokeObjectURL(this.entries.get(oldest)!); this.entries.delete(oldest); }
-      return url;
-    } finally { this.active--; this.queue.shift()?.(); }
+      if (recipe) canvas = renderPhoto(bitmap, recipe, 600);
+      else {
+        canvas = document.createElement('canvas');
+        const scale = Math.min(1, 600 / Math.max(bitmap.width, bitmap.height));
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      }
+    } finally { bitmap.close(); }
+    try {
+      return await new Promise<Blob>((resolve, reject) => canvas.toBlob(
+        value => value ? resolve(value) : reject(new Error('Thumbnail encoding failed')), 'image/jpeg', .8));
+    } finally { canvas.width = canvas.height = 1; }
   }
   dispose(): void { this.disposed = true; for (const url of this.entries.values()) URL.revokeObjectURL(url); this.entries.clear(); }
 }

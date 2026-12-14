@@ -139,17 +139,57 @@ def visible_photo_name(name, show_hidden):
     return show_hidden and not name.startswith(('.photo-workspace-', '.photo-edit-', '.photo-undo-'))
 
 
+# Catalog browsing must never implicitly walk a collection or wake a missing disk.
+LOCAL_ACTIONS = {'catalog', 'query', 'photo', 'tag-ids', 'pending', 'queue-tags',
+                 'discard-tags', 'pixel-state', 'advanced-person-names'}
+
+
+def volume_id(root):
+    if sys.platform != 'darwin' or not str(root).startswith('/Volumes/'):
+        return ''
+    mount = Path(*Path(root).parts[:3])
+    if not os.path.ismount(mount):
+        return ''
+    # Ask the mounted filesystem directly. diskutil can wait minutes on a
+    # busy exFAT drive even when the mounted volume UUID is already cached.
+    import ctypes
+    import struct
+    # Darwin sys/attr.h: ATTR_BIT_MAP_COUNT, ATTR_VOL_INFO | ATTR_VOL_UUID.
+    attrs = struct.pack('=HHIIIII', 5, 0, 0, 0x80040000, 0, 0, 0)
+    data = ctypes.create_string_buffer(20)
+    getattrs = ctypes.CDLL(None).getattrlist
+    getattrs.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+    if getattrs(os.fsencode(mount), attrs, data, len(data), 0) or struct.unpack_from('=I', data.raw)[0] != 20:
+        return ''
+    return str(uuid.UUID(bytes=data.raw[4:])).upper()
+
+
+def check_source(settings):
+    if settings.get('workOffline'):
+        raise ValueError('Work offline is enabled. Reconnect before accessing originals.')
+    root = Path(settings['photoFolder']).expanduser().absolute()
+    expected = settings.get('volumeIds', {}).get(str(root))
+    if not root.is_dir() or (expected and volume_id(root) != expected):
+        raise ValueError('Photo library offline. Connect the original drive to continue.')
+    return root.resolve()
+
+
 def folder_request(request, scan=False):
-    """Index user-selected photos locally. This rebuildable index belongs to the plugin."""
+    """The index and edit history are local even when the originals are offline."""
     settings = dict(request.get('settings', {}))
-    root = Path(settings.get('photoFolder', '')).expanduser().resolve()
-    if not settings.get('photoFolder') or not root.is_dir():
+    if not settings.get('photoFolder'):
         raise ValueError('Choose an existing photo folder in settings, then click Scan photos.')
+    local = request.get('action') in LOCAL_ACTIONS and not scan
+    root = Path(os.path.abspath(os.path.expanduser(settings['photoFolder']))) if local else check_source(settings)
+    if local and not str(root).startswith('/Volumes/'):
+        root = root.resolve()
     key = hashlib.sha256(str(root).encode()).hexdigest()[:24]
     directory = Path(request['dataDir']) / 'folder-indexes'
     directory.mkdir(parents=True, exist_ok=True)
     db = directory / (key + '.db')
     report = None
+    if not db.exists() and request.get('action') not in ('scan', None):
+        raise ValueError('No local catalog yet. Connect the photo drive and click Scan photos.')
     if scan or not db.exists():
         tool = exiftool_path(settings.get('exiftoolPath', ''))
         conn = sqlite3.connect(db, timeout=30)
@@ -181,10 +221,21 @@ def folder_request(request, scan=False):
                     conn.execute('INSERT OR IGNORE INTO Tags(pid,name) VALUES (?,?)', (parent, part))
                     parent = conn.execute('SELECT id FROM Tags WHERE pid=? AND name=?', (parent, part)).fetchone()[0]
                 return parent
-            known = {p: (iid, stamp) for p, iid, stamp in conn.execute('SELECT path,imageid,stamp FROM FolderFiles')}
+            partial = request.get('scanFolder')
+            start = Path(partial).resolve(strict=True) if partial else root
+            if not start.is_relative_to(root) or not start.is_dir() or any(
+                    item.startswith('.') for item in start.relative_to(root).parts):
+                raise ValueError('Choose a visible folder inside this library.')
+            prefix = start.relative_to(root).as_posix() + '/' if start != root else ''
+            rows = conn.execute('SELECT path,imageid,stamp FROM FolderFiles WHERE path >= ? AND path < ?',
+                                (prefix, prefix[:-1] + '0')) if prefix else conn.execute('SELECT path,imageid,stamp FROM FolderFiles')
+            known = {p: (iid, stamp) for p, iid, stamp in rows
+                     if not partial or '/' not in p[len(prefix):]}
+            def fail_walk(error):
+                raise error  # An unreadable directory must never look like a deletion.
             seen, changed = set(), []
-            for base, dirs, names in os.walk(root, followlinks=False):
-                dirs[:] = [d for d in dirs if not d.startswith('.') and not (Path(base) / d).is_symlink()]
+            for base, dirs, names in os.walk(start, followlinks=False, onerror=fail_walk):
+                dirs[:] = [] if partial else [d for d in dirs if not d.startswith('.') and not (Path(base) / d).is_symlink()]
                 for name in names:
                     path = Path(base) / name
                     if not visible_photo_name(name, settings.get('showHiddenPhotos', False)) or path.suffix.lower() not in PHOTO_EXTENSIONS or path.is_symlink():
@@ -244,18 +295,45 @@ def folder_request(request, scan=False):
                 conn.commit()
                 print('PW_PROGRESS ' + json.dumps({'processed': processed, 'total': len(changed), 'errors': len(errors)}), file=sys.stderr, flush=True)
                 conn.execute('BEGIN IMMEDIATE')
+            check_source(settings)
             for rel, (iid, _) in known.items():
                 if rel not in seen: conn.execute('UPDATE Images SET status=0 WHERE id=?', (iid,))
             conn.commit()
             report = {'found': len(seen), 'read': read_count, 'unchanged': len(seen) - len(changed), 'failed': len(errors), 'errors': errors[:20]}
-            atomic_json(directory / (key + '.scan.json'), report)
+            if not partial:
+                atomic_json(directory / (key + '.scan.json'), report)
         finally:
             conn.close()
-    return {**request, 'settings': settings, 'indexPath': str(db), 'scanReport': report}
+    return {**request, 'settings': settings, 'indexPath': str(db), 'catalogRoot': root, 'scanReport': report}
 
 
 class UnsupportedEmbeddedFormat(ValueError):
     pass
+
+
+def apply_tags(tags, patch):
+    return sorted((set(tags) | set(patch.get('addTags', []))) - set(patch.get('removeTags', [])))
+
+
+def validate_tags(patch):
+    for key in ['addTags', 'removeTags']:
+        if key in patch:
+            if not isinstance(patch[key], list) or any(not isinstance(t, str) or not t.strip() or any(not part.strip() for part in t.split('/')) or '|' in t or '\n' in t or '\r' in t for t in patch[key]):
+                raise ValueError('Tags must have nonempty hierarchy components and cannot contain | or newlines.')
+
+
+
+def tag_change_patch(tags, change):
+    old, new = change['from'], change.get('to')
+    if not isinstance(old, str) or not old.strip() or (new is not None and (not isinstance(new, str) or not new.strip())):
+        raise ValueError('Invalid tag change')
+    sources = change.get('fromTags', [old])
+    if not sources or any(not isinstance(t, str) or not t.strip() for t in sources) or (len(sources) > 1 and new is not None): raise ValueError('Invalid batch tag deletion')
+    matches = [tag for tag in tags if any(tag == source or (change.get('descendants', True) and tag.startswith(source + '/')) for source in sources)]
+    if not matches:
+        return None
+    return {'removeTags': matches, 'addTags': [new + tag[len(old):] for tag in matches] if new else []}
+
 
 
 class Catalog:
@@ -275,12 +353,17 @@ class Catalog:
         self.roots = [dict(r) for r in self.conn.execute('SELECT id,label,status,type,identifier,specificPath FROM AlbumRoots')]
         identity = str(self.db) + json.dumps([(r['id'], r['identifier'], r['specificPath']) for r in self.roots])
         self.key = hashlib.sha256(identity.encode()).hexdigest()[:24]
+        # A migrated catalog keeps its links, per-image settings and undo namespace.
+        saved = self.conn.execute("SELECT value FROM Settings WHERE keyword='CoherenceCatalogId'").fetchone()
+        if saved and len(saved[0]) == 24 and all(c in '0123456789abcdef' for c in saved[0]):
+            self.key = saved[0]
+        self.local = request.get('action') in LOCAL_ACTIONS
         self.data = Path(request.get('dataDir', tempfile.gettempdir())) / self.key
         self.journal = self.data / 'journal'
         self.locations_path = self.data / 'locations.json'
         self.locations = json.loads(self.locations_path.read_text()) if self.locations_path.exists() else {}
         self.trash_paths = self.data / 'trashed-paths.json'
-        if self.trash_paths.exists():
+        if request.get('action') in ('scan', 'recover', None) and self.trash_paths.exists():
             restored = json.loads(self.trash_paths.read_text())
             for iid, path in restored.items():
                 if self.locations.get(iid, '') is None and Path(path).is_file():
@@ -313,13 +396,70 @@ class Catalog:
         for iid, value in self.pending.items():
             m = value['metadata']
             self.conn.execute('INSERT INTO overlay VALUES (?,?,?,?,?,?,?)', (int(iid), m['rating'], m['color'], m['pick'], m.get('title', ''), m.get('caption', ''), json.dumps(m['tags'])))
+        # Drafts affect browsing only. Writers must always start with saved metadata.
+        self.drafts = {}
+        if 'TagDrafts' in tables and request.get('action') in ('catalog', 'scan', 'query', 'photo', 'tag-ids'):
+            patches = {iid: json.loads(value) for iid, value in self.conn.execute('SELECT imageid,patch FROM TagDrafts')}
+            bases = self.saved_tags(patches)
+            for iid, patch in patches.items():
+                tags = apply_tags(bases[iid], patch)
+                self.drafts[iid] = tags
+                self.conn.execute('INSERT INTO overlay(imageid,tags) VALUES (?,?) ON CONFLICT(imageid) DO UPDATE SET tags=excluded.tags',
+                                  (iid, json.dumps(tags)))
         # Finish the TEMP overlay transaction so a file move can update the index
         # through its separate writer even when metadata undo records exist.
         self.conn.commit()
         self.conn.execute('PRAGMA query_only=ON')
 
+    def saved_tags(self, ids):
+        result = {iid: set() for iid in ids}
+        for iid, tid in self.conn.execute('SELECT imageid,tagid FROM ImageTags WHERE imageid IN (SELECT value FROM json_each(?))',
+                                          (json.dumps(list(ids)),)):
+            if tid in self.tags:
+                result[iid].add(self.tags[tid])
+        for iid in result:
+            if str(iid) in self.pending:
+                result[iid] = set(self.pending[str(iid)]['metadata']['tags'])
+        return result
+
+    def queue_tags(self, ids, patch, change=None):
+        # IDs follow moves and renames in this collection. No originals are opened.
+        ids = list(dict.fromkeys(map(int, ids)))
+        edits = []
+        with closing(sqlite3.connect(self.db, timeout=30)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('CREATE TABLE IF NOT EXISTS TagDrafts (imageid INTEGER PRIMARY KEY, patch TEXT NOT NULL)')
+            bases = self.saved_tags(ids)
+            visible = {row[0] for row in self.conn.execute('SELECT id FROM visible_images WHERE id IN (SELECT value FROM json_each(?))',
+                                                            (json.dumps(ids),))}
+            if len(visible) != len(ids):
+                raise ValueError('Some selected photos are unavailable. Refresh the selection and try again.')
+            for iid in ids:
+                row = db.execute('SELECT patch FROM TagDrafts WHERE imageid=?', (iid,)).fetchone()
+                before = apply_tags(bases[iid], json.loads(row[0]) if row else {})
+                update = tag_change_patch(before, change) if change else patch
+                if not update:
+                    continue
+                if not set(update) <= {'addTags', 'removeTags'}:
+                    raise ValueError('Only tags can be queued.')
+                validate_tags(update)
+                after = apply_tags(before, update)
+                delta = {'addTags': sorted(set(after) - bases[iid]), 'removeTags': sorted(bases[iid] - set(after))}
+                queued = bool(delta['addTags'] or delta['removeTags'])
+                if queued:
+                    db.execute('INSERT OR REPLACE INTO TagDrafts VALUES (?,?)', (iid, json.dumps(delta)))
+                else:
+                    db.execute('DELETE FROM TagDrafts WHERE imageid=?', (iid,))
+                edits.append(dict(id=iid, before=before, tags=after, queued=queued))
+        return edits
+
+    def remove_drafts(self, ids):
+        if ids and 'TagDrafts' in self.tables:
+            with closing(sqlite3.connect(self.db, timeout=30)) as db, db:
+                db.executemany('DELETE FROM TagDrafts WHERE imageid=?', [(iid,) for iid in ids])
+
     def root_path(self, root):
-        return Path(self.settings['photoFolder']).expanduser().resolve()
+        return self.request.get('catalogRoot') or Path(self.settings['photoFolder']).expanduser().resolve()
 
     def path(self, row, require=False):
         root = next((r for r in self.roots if r['id'] == row['rootId']), None)
@@ -330,12 +470,13 @@ class Catalog:
             return None
         override = self.locations.get(str(row['id']))
         if override:
-            result = Path(override).resolve()
+            result = Path(os.path.abspath(override)) if self.local else Path(override).resolve()
             if not any(self.root_path(root) and result.is_relative_to(self.root_path(root)) for root in self.roots): raise ValueError('Stored photo location is outside the collection.')
             if require and not result.is_file(): raise ValueError('Photo is offline or missing.')
             return str(result)
         relative = row['relativePath'].replace('\\', '/').lstrip('/')
-        result = (base / relative / row['name']).resolve()
+        candidate = base / relative / row['name']
+        result = Path(os.path.abspath(candidate)) if self.local else candidate.resolve()
         if not result.is_relative_to(base):
             raise ValueError('Photo path escapes its configured collection root.')
         if require and not result.is_file():
@@ -363,7 +504,7 @@ class Catalog:
           COALESCE(o.pick,{pick}) AS pick,info.creationDate AS date,info.width,info.height,info.format,
           {camera} AS camera,{lens} AS lens,{gps} AS hasGps,
           COALESCE(o.title,{title}) AS title,COALESCE(o.caption,{caption}) AS caption,
-          o.tags AS overlayTags, o.imageid AS pendingId
+          o.tags AS overlayTags
           FROM visible_images i JOIN Albums a ON a.id=i.album
           LEFT JOIN ImageInformation info ON info.imageid=i.id
           LEFT JOIN overlay o ON o.imageid=i.id
@@ -380,11 +521,18 @@ class Catalog:
         for row in self.conn.execute(f'SELECT imageid,tagid FROM ImageTags WHERE imageid IN ({placeholders})', ids):
             if row['tagid'] in self.tags:
                 paths.setdefault(row['imageid'], []).append(self.tags[row['tagid']])
+        # Use the index's scan stamp so a cache hit needs no stat of the original.
+        indexed_paths = [r['relativePath'].strip('/') + '/' + r['name'] for r in rows]
+        stamps = dict(self.conn.execute(f'SELECT imageid,stamp FROM FolderFiles WHERE path IN ({placeholders})',
+                                        [path.lstrip('/') for path in indexed_paths]))
         result = []
         for item in rows:
             row = dict(item)
             row['tags'] = sorted(json.loads(row.pop('overlayTags'))) if row['overlayTags'] is not None else sorted(paths.get(row['id'], []))
-            row['pending'] = row.pop('pendingId') is not None
+            row['pending'] = str(row['id']) in self.pending
+            if row['id'] in stamps:
+                edit = self.pending.get(str(row['id']), {})
+                row['thumbnailRevision'] = stamps[row['id']] + ':' + edit.get('hash', '')
             row['path'] = self.path(row)
             if str(row['id']) in self.locations and row['path']: row['name'] = Path(row['path']).name
             result.append(row)
@@ -415,7 +563,9 @@ class Catalog:
                 params.append(int(filters[key]))
         group = ''
         if filters.get('folderAbsolute'):
-            folder = os.path.normcase(str(Path(filters['folderAbsolute']).resolve()))
+            folder = os.path.normcase(os.path.abspath(filters['folderAbsolute']))
+            if not folder.startswith('/Volumes/'):
+                folder = str(Path(folder).resolve())
             prefix = folder.rstrip(os.sep) + os.sep
             recursive = filters.get('folderRecursive', True)
             def matches(path):
@@ -518,7 +668,7 @@ class Catalog:
             row = dict(root)
             resolved = self.root_path(root)
             row['path'] = str(resolved) if resolved else ''
-            row['online'] = bool(resolved and resolved.is_dir())
+            row['online'] = self.request.get('online', False) if self.local else bool(resolved and resolved.is_dir())
             row['suggestions'] = []
             roots.append(row)
         tag_counts, folder_counts = {}, {}
@@ -529,6 +679,9 @@ class Catalog:
                 assigned.setdefault(row['imageid'], set()).add(self.tags[row['tagid']])
         for iid, value in self.pending.items():
             if int(iid) in visible: assigned[int(iid)] = set(value['metadata']['tags'])
+        for iid, tags in self.drafts.items():
+            if iid in visible:
+                assigned[iid] = set(tags)
         for tags in assigned.values():
             ancestors = {'/'.join(tag.split('/')[:depth]) for tag in tags for depth in range(1, len(tag.split('/')) + 1)}
             for tag in ancestors: tag_counts[tag] = tag_counts.get(tag, 0) + 1
@@ -547,7 +700,7 @@ class Catalog:
                 'tags': sorted(tag_counts, key=str.casefold), 'tagCounts': tag_counts, 'folderCounts': folder_counts,
                 'albums': [dict(r) for r in self.conn.execute('SELECT id,albumRoot AS rootId,relativePath AS path FROM Albums ORDER BY relativePath')],
                 'count': len(visible),
-                'pendingCount': len(self.pending)}
+                'pendingCount': len(self.pending), 'tagDrafts': self.drafts}
 
     def metadata(self, photo):
         return {key: photo.get(key, '') for key in ['tags', 'rating', 'color', 'pick', 'title', 'caption']}
@@ -568,10 +721,7 @@ class Catalog:
         for key, maximum in [('rating', 5), ('color', 9), ('pick', 3)]:
             if key in patch and (not isinstance(patch[key], int) or not 0 <= patch[key] <= maximum):
                 raise ValueError('Invalid ' + key)
-        for key in ['addTags', 'removeTags']:
-            if key in patch:
-                if not isinstance(patch[key], list) or any(not isinstance(t, str) or not t.strip() or any(not part.strip() for part in t.split('/')) or '|' in t or '\n' in t or '\r' in t for t in patch[key]):
-                    raise ValueError('Tags must have nonempty hierarchy components and cannot contain | or newlines.')
+        validate_tags(patch)
         photo = self.photo(image_id)
         source = Path(self.path(photo, require=True))
         embedded = self.settings.get('writeMode', 'embedded') == 'embedded'
@@ -617,7 +767,7 @@ class Catalog:
                     for key, disk_key in [('rating', 'Rating'), ('color', 'ColorLabel'), ('pick', 'PickLabel'), ('title', 'Title'), ('caption', 'Description')]:
                         if disk_key in disk:
                             metadata[key] = disk[disk_key] if key in ['title', 'caption'] else int(disk[disk_key])
-            metadata['tags'] = sorted((set(metadata['tags']) | set(patch.get('addTags', []))) - set(patch.get('removeTags', [])))
+            metadata['tags'] = apply_tags(metadata['tags'], patch)
             for key in ['rating', 'color', 'pick', 'title', 'caption']:
                 if key in patch:
                     metadata[key] = patch[key]
@@ -829,7 +979,10 @@ class Catalog:
                 atomic_json(path, record)
             records.append(record)
         # Rebuild state from ordered journal, including operations committed before a crash.
-        pending = {}
+        # A migrated library can retain the last saved state even if the old
+        # drive's complete undo history has not yet been imported.
+        baseline = self.data / 'migration-baseline.json'
+        pending = json.loads(baseline.read_text('utf-8')) if baseline.exists() else {}
         for record in sorted(records, key=lambda r: r['created']):
             if record['status'] == 'committed':
                 pending[str(record['imageId'])] = {'metadata': record['metadata'], 'target': record['target'], 'hash': record['afterHash'], 'operation': record['id']}
@@ -954,6 +1107,11 @@ class Catalog:
 
 def dispatch(request):
     action = request.get('action')
+    if action == 'probe':
+        root = Path(request['settings']['photoFolder']).expanduser().absolute()
+        found = volume_id(root) if root.is_dir() else ''
+        expected = request['settings'].get('volumeIds', {}).get(str(root))
+        return {'online': root.is_dir() and (not expected or expected == found), 'volume': found}
     if action.startswith('advanced-'):
         return advanced_request(request)
     if action == 'diagnostics':
@@ -974,6 +1132,15 @@ def dispatch(request):
         request = prepared
     cat = Catalog(request)
     try:
+        if request.get('catalog') is not None and request['catalog'] != cat.key:
+            raise ValueError('Collection changed. Reopen the photo library.')
+        if action == 'queue-tags':
+            if not cat.settings.get('writesEnabled') or not cat.settings.get('deferTags'):
+                raise ValueError('Enable metadata writing and batch tagging first.')
+            return cat.queue_tags(request['ids'], request['patch'], request.get('tagChange'))
+        if action == 'discard-tags':
+            cat.remove_drafts(request['ids'])
+            return {}
         if action in ['catalog', 'scan']:
             result = cat.catalog()
             if request.get('scanReport') is not None: result['scanReport'] = request['scanReport']
@@ -986,6 +1153,11 @@ def dispatch(request):
             cat.recover_file_operations()
             cat.recover()
             return {'pendingCount': len(cat.pending)}
+        if action == 'rename-external':
+            cat.prepare_folder_rename(request['source'], request['target'])
+            os.rename(request['source'], request['target'])
+            cat.finish_folder_rename()
+            return {}
         if action == 'prepare-folder-rename':
             cat.prepare_folder_rename(request['source'], request['target'])
             return {}
@@ -1022,6 +1194,7 @@ def dispatch(request):
                 except (ValueError, OSError) as error:
                     if action == 'file-deleted': raise
                     errors.append(f'Photo {iid}: {error}')
+            cat.remove_drafts([int(entry['id']) for entry in entries if cat.locations.get(str(entry['id']), '') is None])
             atomic_json(cat.trash_paths, trashed)
             atomic_json(cat.locations_path, cat.locations)
             return {'errors': errors} if action == 'trash-record' else {'removed': iid}
@@ -1033,32 +1206,39 @@ def dispatch(request):
             def matches(value): return any(value == tag or (descendants and value.startswith(tag + '/')) for tag in tags)
             tag_ids = [str(int(tid)) for tid, path in cat.tags.items() if matches(path)]
             ids = {row[0] for row in cat.conn.execute("SELECT DISTINCT i.id FROM visible_images i JOIN Albums a ON a.id=i.album JOIN ImageTags t ON t.imageid=i.id LEFT JOIN overlay o ON o.imageid=i.id WHERE i.status=1 AND i.category=1 AND o.imageid IS NULL AND t.tagid IN (" + (','.join(tag_ids) or '-1') + ')')}
-            for iid, pending in cat.pending.items():
-                if any(matches(tag) for tag in pending['metadata']['tags']) and cat.conn.execute('SELECT 1 FROM visible_images i JOIN Albums a ON a.id=i.album WHERE i.id=? AND i.status=1 AND i.category=1', (int(iid),)).fetchone(): ids.add(int(iid))
+            for iid, tags_json in cat.conn.execute('SELECT imageid,tags FROM overlay JOIN visible_images ON id=imageid'):
+                if any(matches(tag) for tag in json.loads(tags_json)):
+                    ids.add(iid)
             return sorted(iid for iid in ids if cat.locations.get(str(iid), '') is not None)
         if action == 'write':
             if not cat.settings.get('writesEnabled'):
                 raise ValueError('Enable metadata writing in Coherence Photo settings first.')
             successes, errors = [], []
+            committed = []
             for image_id in request.get('ids', []):
                 try:
                     patch = request['patch']
                     change = request.get('tagChange')
                     if change:
-                        old, new = change['from'], change.get('to')
-                        if not isinstance(old, str) or not old.strip() or (new is not None and (not isinstance(new, str) or not new.strip())):
-                            raise ValueError('Invalid tag change')
-                        sources = change.get('fromTags', [old])
-                        if not sources or any(not isinstance(t, str) or not t.strip() for t in sources) or (len(sources) > 1 and new is not None): raise ValueError('Invalid batch tag deletion')
-                        matches = [tag for tag in cat.photo(int(image_id))['tags'] if any(tag == source or (change.get('descendants', True) and tag.startswith(source + '/')) for source in sources)]
-                        if not matches:
+                        patch = tag_change_patch(cat.photo(int(image_id))['tags'], change)
+                        if not patch:
                             continue
-                        patch = {'removeTags': matches, 'addTags': [new + tag[len(old):] for tag in matches] if new else []}
+                    if request.get('applyDrafts'):
+                        row = cat.conn.execute('SELECT patch FROM TagDrafts WHERE imageid=?', (image_id,)).fetchone()
+                        if not row:
+                            continue
+                        patch = json.loads(row[0])
                     successes.append(cat.write(int(image_id), patch, request['batch']))
+                    if request.get('applyDrafts'):
+                        committed.append((image_id, row[0]))
                 except UnsupportedEmbeddedFormat as error:
                     errors.append({'id': image_id, 'error': str(error), 'skipped': True})
                 except Exception as error:
                     errors.append({'id': image_id, 'error': str(error)})
+            if committed:
+                # A newer draft for the same photo must survive this batch.
+                with closing(sqlite3.connect(cat.db, timeout=30)) as db, db:
+                    db.executemany('DELETE FROM TagDrafts WHERE imageid=? AND patch=?', committed)
             return {'successes': successes, 'errors': errors}
         if action == 'save-pixels':
             return cat.save_pixels(request)

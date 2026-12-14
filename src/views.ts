@@ -1,3 +1,4 @@
+import { folderTree as buildFolderTree } from './library';
 import { FolderColorPicker } from './folder-colors';
 import { IdentifyPeople } from './identify-people';
 import { ItemView, WorkspaceLeaf, Notice, Setting, normalizePath, FileSystemAdapter, Menu, TFolder, TFile, setIcon } from 'obsidian';
@@ -33,6 +34,8 @@ export class TagsView extends PhotoView {
   private tagCatalog = '';
   private collapsed = new Set<string>();
   private foldersClosed = new Set<string>();
+  private folderCatalog = '';
+  private extraFolders = new Map<string, string[]>();
   private tagsAllClosed = false;
   private folderRows = new Map<string, HTMLElement>();
   private highlightedPath: string | null = null;
@@ -41,7 +44,7 @@ export class TagsView extends PhotoView {
   getDisplayText(): string { return 'Photo tags'; }
   getIcon(): string { return 'tags'; }
   async onOpen(): Promise<void> {
-    this.base(); for (const entry of this.app.vault.getAllLoadedFiles()) if (entry instanceof TFolder) this.foldersClosed.add(entry.path); this.contentEl.addClass('pw-navigation'); this.listen('catalog', () => this.render()); this.listen('tags', () => this.render()); this.listen('selection', () => this.renderActions()); this.listen('status', () => this.renderActions());
+    this.base(); this.listen('directories', () => { this.extraFolders.clear(); this.render(); }); this.contentEl.addClass('pw-navigation'); this.listen('catalog', () => this.render()); this.listen('tags', () => this.render()); this.listen('selection', () => this.renderActions()); this.listen('status', () => this.renderActions());
     this.listen('filters', () => this.syncFolderHighlight());
     this.listen('browser-folder', () => this.syncFolderHighlight());
     this.listen('folder-colors', () => this.render());
@@ -132,25 +135,45 @@ export class TagsView extends PhotoView {
     }
     notes.createEl('p', { cls: 'pw-hint', text: [...noteTags].sort().join(' · ') || 'No vault note tags.' });
     const lower = this.contentEl.createDiv('pw-folders-section');
-    const folderHead = lower.createDiv('pw-panel-head'); folderHead.createEl('strong', { text: 'Vault folders' });
-    const toggle = button(folderHead, '', () => { this.foldersAllClosed = !this.foldersAllClosed; this.foldersClosed.clear(); if (this.foldersAllClosed) for (const entry of this.app.vault.getAllLoadedFiles()) if (entry instanceof TFolder) this.foldersClosed.add(entry.path); this.render(); }, this.foldersAllClosed ? 'Expand all folders' : 'Collapse all folders');
+    const catalog = this.plugin.catalog;
+    const root = catalog?.roots[0]?.path || this.plugin.settings.photoFolder;
+    const changedLibrary = this.folderCatalog !== (catalog?.key ?? '');
+    if (changedLibrary) {
+      this.folderCatalog = catalog?.key ?? ''; this.extraFolders.clear(); this.foldersAllClosed = true;
+    }
+    const children = buildFolderTree(root, [...Object.keys(catalog?.folderCounts ?? {}), ...Array.from(this.extraFolders.values()).flat()]);
+    if (changedLibrary) this.foldersClosed = new Set(children.keys());
+    const discover = (path: string) => {
+      if (!this.plugin.online || !catalog || this.extraFolders.has(path)) return;
+      this.extraFolders.set(path, []);
+      void this.plugin.directories(join(root, path)).then(entries => {
+        if (this.plugin.catalog?.key !== catalog.key) return;
+        this.extraFolders.set(path, entries);
+        if (entries.length) this.render();
+      }).catch(() => this.extraFolders.delete(path));
+    };
+    discover('');
+    const folderHead = lower.createDiv('pw-panel-head'); folderHead.createEl('strong', { text: 'Photo folders' });
+    const toggle = button(folderHead, '', () => { this.foldersAllClosed = !this.foldersAllClosed; this.foldersClosed = new Set(this.foldersAllClosed ? children.keys() : []); this.render(); }, this.foldersAllClosed ? 'Expand all folders' : 'Collapse all folders');
     setIcon(toggle, this.foldersAllClosed ? 'unfold-vertical' : 'fold-vertical');
     const folderTree = lower.createDiv('pw-folder-tree');
     const adapter = this.app.vault.adapter;
     const openFolder = async (path: string) => {
-      if (!(adapter instanceof FileSystemAdapter)) return;
+      if (!root) return;
+      discover(path); this.plugin.watchFolder(join(root, path));
       if (!this.plugin.activeBrowser) await this.plugin.openWorkspace();
       const browser = this.plugin.activeBrowser;
-      if (browser) { browser.filters = { sort: browser.filters.sort, ascending: browser.filters.ascending, folderAbsolute: join(adapter.getBasePath(), path), folderRecursive: this.plugin.settings.includeSubfolders, groupFolders: this.plugin.settings.includeSubfolders }; await browser.reload(); await this.app.workspace.revealLeaf(browser.leaf); this.plugin.emit('filters'); }
+      if (browser) { browser.filters = { sort: browser.filters.sort, ascending: browser.filters.ascending, folderAbsolute: join(root, path), folderRecursive: this.plugin.settings.includeSubfolders, groupFolders: this.plugin.settings.includeSubfolders }; await browser.reload(); await this.app.workspace.revealLeaf(browser.leaf); this.plugin.emit('filters'); }
     };
     const count = (row: HTMLElement, path: string) => {
-      const absolute = adapter instanceof FileSystemAdapter ? join(adapter.getBasePath(), path) : '';
+      const absolute = adapter instanceof FileSystemAdapter ? join(root, path) : '';
       const key = process.platform === 'win32' ? absolute.toLowerCase() : absolute;
       row.createSpan({ cls: 'pw-tree-count', text: (this.plugin.catalog?.folderCounts?.[key] ?? 0).toLocaleString(), attr: { title: 'Indexed photos in this folder and its subfolders' } });
     };
     this.folderRows.clear();
     const addFolder = (row: HTMLElement, path: string, name: string) => {
       this.folderRows.set(path, row);
+      if (catalog && this.plugin.online) { row.dataset.catalog = catalog.key; row.dataset.photoFolder = join(root, path); }
       const entry = button(row, '', () => { void openFolder(path); }, path || name);
       entry.addClass('pw-folder-label');
       const icon = entry.createSpan({ cls: 'pw-folder-icon' });
@@ -163,29 +186,38 @@ export class TagsView extends PhotoView {
         event.preventDefault();
         const menu = new Menu().addItem(i => i.setTitle('Change folder color…').setIcon('palette')
           .onClick(() => new FolderColorPicker(this.plugin, path, name).open()));
-        if (path) menu.addItem(i => i.setTitle('Rename folder…').setIcon('pencil').onClick(() => {
-          const folder = this.app.vault.getFolderByPath(path);
-          if (folder) this.plugin.renameFolder(folder);
-        }));
-        if (adapter instanceof FileSystemAdapter) menu.addItem(i => i.setTitle('Paste').setIcon('clipboard-paste')
-          .setDisabled(!this.plugin.clipboard).onClick(() => this.plugin.pastePhotos(join(adapter.getBasePath(), path))));
+        if (this.plugin.online) {
+          menu.addItem(i => i.setTitle(process.platform === 'darwin' ? 'Open in Finder' : 'Open folder').setIcon('folder-open')
+            .onClick(() => openPhotoDefault(join(root, path)).catch(error => this.plugin.fail(error))));
+          menu.addItem(i => i.setTitle('Refresh this folder only').onClick(() => this.plugin.refresh(join(root, path))));
+          if (path) menu.addItem(i => i.setTitle('Rename folder…').setIcon('pencil').onClick(() => {
+            const folder = adapter instanceof FileSystemAdapter && root === adapter.getBasePath() ? this.app.vault.getFolderByPath(path) : null;
+            if (folder) this.plugin.renameFolder(folder); else this.plugin.renameExternal(path);
+          }));
+          menu.addItem(i => i.setTitle('Paste').setIcon('clipboard-paste')
+            .setDisabled(!this.plugin.clipboard).onClick(() => this.plugin.pastePhotos(join(root, path))));
+        }
         menu.showAtMouseEvent(event);
       });
     };
-    addFolder(folderTree.createDiv('pw-folder-row'), '', 'All vault photos');
-    const walk = (folder: TFolder, parent: HTMLElement, depth: number) => {
-      for (const child of folder.children.filter((entry): entry is TFolder => entry instanceof TFolder).sort((a, b) => a.name.localeCompare(b.name))) {
-        const row = parent.createDiv('pw-folder-row'); row.style.setProperty('--pw-depth', String(depth));
-        const closed = this.foldersClosed.has(child.path);
-        if (child.children.some(entry => entry instanceof TFolder)) {
-          const toggle = button(row, '', () => { if (closed) this.foldersClosed.delete(child.path); else this.foldersClosed.add(child.path); this.render(); }, closed ? 'Expand folder' : 'Collapse folder');
+    addFolder(folderTree.createDiv('pw-folder-row'), '', root ? basename(root) || root : 'All photos');
+    const walk = (parent: string, depth: number) => {
+      for (const name of [...(children.get(parent) ?? [])].sort((a,b) => a.localeCompare(b))) {
+        const path = parent ? parent + '/' + name : name;
+        const row = folderTree.createDiv('pw-folder-row'); row.style.setProperty('--pw-depth', String(depth));
+        const closed = this.foldersClosed.has(path);
+        if (children.has(path)) {
+          const toggle = button(row, '', () => {
+            if (closed) { this.foldersClosed.delete(path); discover(path); } else this.foldersClosed.add(path);
+            this.render();
+          }, closed ? 'Expand folder' : 'Collapse folder');
           toggle.addClass('pw-tree-toggle'); setIcon(toggle, closed ? 'chevron-right' : 'chevron-down');
         } else row.createSpan({ cls: 'pw-tree-spacer' });
-        addFolder(row, child.path, child.name);
-        if (!closed) walk(child, parent, depth + 1);
+        addFolder(row, path, name);
+        if (!closed) walk(path, depth + 1);
       }
     };
-    walk(this.app.vault.getRoot(), folderTree, 0);
+    walk('', 0);
     this.syncFolderHighlight(true);
     if (upperHeight) upper.style.height = upperHeight;
     upper.scrollTop = upperScroll; lower.scrollTop = lowerScroll; this.renderActions();
@@ -194,7 +226,7 @@ export class TagsView extends PhotoView {
     const absolute = this.plugin.activeBrowser?.filters.folderAbsolute;
     const adapter = this.app.vault.adapter;
     const path = absolute && adapter instanceof FileSystemAdapter
-      ? relative(adapter.getBasePath(), absolute).split(sep).join('/')
+      ? relative(this.plugin.catalog?.roots[0]?.path || adapter.getBasePath(), absolute).split(sep).join('/')
       : null;
     const changed = path !== this.highlightedPath;
     if (!changed && !redrawn) return;
@@ -204,7 +236,7 @@ export class TagsView extends PhotoView {
     this.highlightedPath = path;
     if (path === null) return;
     const row = this.folderRows.get(path);
-    if (!row && changed && this.app.vault.getFolderByPath(path)) {
+    if (!row && changed && !path.startsWith('..')) {
       const parts = path.split('/');
       for (let i = 1; i < parts.length; i++) this.foldersClosed.delete(parts.slice(0, i).join('/'));
       this.render();
@@ -288,6 +320,11 @@ export class BrowserView extends PhotoView {
   private bitmap: ImageBitmap | null = null;
   private thumbnails!: ThumbnailCache;
   private observer: IntersectionObserver | null = null;
+  private nearbyTiles = new Set<HTMLElement>();
+  private pendingTiles = new Map<number, HTMLElement>();
+  private nextBackgroundIndex = 0;
+  private readingTiles = 0;
+  private readingBackground = false;
   private grid!: HTMLElement;
   private preview!: HTMLElement;
   private footer!: HTMLElement;
@@ -315,13 +352,16 @@ export class BrowserView extends PhotoView {
   async setState(state: { filters?: Filters }, result: { history: boolean }): Promise<void> { if (state.filters) this.filters = state.filters; await super.setState(state, result); if (this.grid) await this.reload(); }
   async onOpen(): Promise<void> {
     this.base(); this.contentEl.addClass('pw-browser'); this.contentEl.tabIndex = 0;
-    this.thumbnails = new ThumbnailCache(this.plugin.bridge, photo => this.plugin.settings.recipes[this.plugin.recipeKey(photo.id)]);
+    this.thumbnails = new ThumbnailCache(this.plugin.bridge, photo => this.plugin.settings.recipes[this.plugin.recipeKey(photo.id)], () => this.plugin.settings.cacheThumbnails);
     this.plugin.activeBrowser = this; this.plugin.emit('filters');
     this.toolbar = this.contentEl.createDiv('pw-toolbar');
     this.grid = this.contentEl.createDiv('pw-grid'); this.grid.setAttribute('role', 'listbox'); this.grid.setAttribute('aria-multiselectable', 'true'); this.grid.setAttribute('aria-label', 'Photo thumbnails');
     this.preview = this.contentEl.createDiv('pw-preview'); this.preview.hidden = true;
     this.footer = this.contentEl.createDiv('pw-footer');
-    this.listen('catalog', () => { void this.reload(); }); this.listen('status', () => this.renderFooter());
+    this.listen('drafts', () => this.renderPendingTags());
+    this.listen('tags', () => this.renderPendingTags());
+    this.listen('drive', () => { if (this.mode === 'grid') void this.reload(true); else this.renderFooter(); });
+    this.listen('catalog', () => { void this.reload(); }); this.listen('status', () => { this.renderFooter(); this.renderPendingTags(); });
     this.registerDomEvent(this.contentEl.ownerDocument, 'keydown', event => {
       const target = event.target as HTMLElement;
       if (this.plugin.activeBrowser !== this || !target.closest('.pw-view') || target.closest('.modal-container') || event.altKey || !(event.ctrlKey || event.metaKey)) return;
@@ -358,10 +398,10 @@ export class BrowserView extends PhotoView {
     this.renderToolbar(); this.renderFooter(); if (this.plugin.catalog) await this.reload(); else empty(this.grid, 'Your photos, connected', 'Open connection settings to choose a photo folder.');
   }
   async onClose(): Promise<void> {
-    this.pageObserver?.disconnect(); this.requestId++; this.previewId++; this.cancelDrag?.(); this.observer?.disconnect(); this.thumbnails.dispose(); this.bitmap?.close();
+    this.pageObserver?.disconnect(); this.requestId++; this.previewId++; this.cancelDrag?.(); this.resetThumbnailQueue(); this.thumbnails.dispose(); this.bitmap?.close();
     if (this.recipeTimer) clearTimeout(this.recipeTimer); if (this.renderTimer) clearTimeout(this.renderTimer);
     if (this.current && this.mode === 'preview') await this.plugin.saveRecipe(this.current.id, this.recipe, this.recipeCatalog);
-    if (this.plugin.activeBrowser === this) { this.plugin.activeBrowser = null; this.plugin.emit('browser-folder'); }
+    if (this.plugin.activeBrowser === this) { this.plugin.watchFolder(); this.plugin.activeBrowser = null; this.plugin.emit('browser-folder'); }
   }
   renderToolbar(): void {
     this.toolbar.empty();
@@ -387,7 +427,8 @@ export class BrowserView extends PhotoView {
         });
       }
       button(this.toolbar, 'Connect', () => this.plugin.openSettings());
-      button(this.toolbar, 'Refresh', () => { void this.plugin.refresh(); });
+      button(this.toolbar, 'Refresh', () => { void this.plugin.refresh(this.filters.folderAbsolute); }, this.filters.folderAbsolute ? 'Refresh direct photos in this folder' : 'Scan the entire library').disabled = !this.plugin.online;
+      if (this.plugin.catalog && !this.plugin.online) button(this.toolbar, 'Offline · Reconnect', () => { void this.plugin.workOffline(false); });
       const search = this.toolbar.createEl('input', { type: 'search', placeholder: 'Search photos…', cls: 'pw-toolbar-search' }); search.value = this.filters.search ?? '';
       let searchTimer: ReturnType<typeof setTimeout>; search.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { this.filters.search = search.value; void this.reload(); }, 350); });
       const sort = this.toolbar.createEl('select', { attr: { 'aria-label': 'Sort photos' } });
@@ -403,10 +444,22 @@ export class BrowserView extends PhotoView {
       if (this.plugin.settings.luckyUndo) button(this.toolbar, 'Undo batch adjustment', () => { void this.plugin.undoLuckyBatch(); this.renderToolbar(); });
       button(this.toolbar, 'Tag selection', () => this.plugin.tagPrompt()); button(this.toolbar, 'Undo metadata', () => { void this.plugin.undo(); });
     }
+    this.renderPendingTags();
+  }
+  private renderPendingTags(): void {
+    this.toolbar.querySelector('.pw-tag-batch')?.remove();
+    const count = this.plugin.pendingFiles;
+    if (!count && !this.plugin.savingDrafts) return;
+    const group = this.toolbar.createDiv('pw-tag-batch');
+    group.createSpan({text: this.plugin.savingDrafts ? 'Queueing tags…' :
+      count.toLocaleString() + (count === 1 ? ' file pending' : ' files pending'), attr: {role: 'status'}});
+    const apply = button(group, 'Apply metadata', () => { void this.plugin.applyDrafts(); });
+    apply.addClass('mod-cta');
+    apply.disabled = !this.plugin.online || this.plugin.savingDrafts || this.plugin.applyingDrafts || this.plugin.scanning;
   }
   renderFooter(): void {
     this.footer.empty(); this.footer.createSpan({ text: this.mode === 'grid' ? `${this.photos.length.toLocaleString()} loaded · ${this.selected.size} selected${this.filters.tag ? ' · ' + this.filters.tag : ''}${this.filters.folderAbsolute ? ' · ' + this.filters.folderAbsolute : ''}` : this.embeddedPreview ? 'Embedded preview · export disabled for RAW preview' : 'Cmd/Ctrl+S saves edits to this file · Cmd/Ctrl+Z undoes' });
-    this.footer.createSpan({ cls: 'pw-status', text: this.plugin.status });
+    this.footer.createSpan({ cls: 'pw-status', text: (this.plugin.catalog && !this.plugin.online ? 'Offline · ' : '') + this.plugin.status });
     if (this.plugin.busy) button(this.footer, 'Cancel batch', () => { this.plugin.cancelled = true; });
   }
   async reload(preserveSelection = false): Promise<void> {
@@ -419,7 +472,7 @@ export class BrowserView extends PhotoView {
     const previousScroll = preserveSelection ? this.grid.scrollTop : 0;
     if (this.current && this.mode === 'preview') await this.plugin.saveRecipe(this.current.id, this.recipe, this.recipeCatalog);
     const token = ++this.requestId;
-    this.observer?.disconnect(); this.photos = []; this.selected.clear(); this.current = null; this.mode = 'grid';
+    this.resetThumbnailQueue(); this.photos = []; this.selected.clear(); this.current = null; this.mode = 'grid';
     this.previewId++; this.bitmap?.close(); this.bitmap = null; this.preview.hidden = true; this.grid.hidden = false; this.grid.empty();
     this.renderToolbar(); this.loading = false; this.hasMore = false; this.plugin.emit('selection');
     if (!this.plugin.catalog) { empty(this.grid, 'Connect a collection', 'Choose a photo folder in settings.'); this.renderFooter(); return; }
@@ -462,26 +515,80 @@ export class BrowserView extends PhotoView {
     if (!next || this.mode !== 'grid') return;
     this.pageObserver = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting) && !this.loading && this.mode === 'grid') void this.loadMore(); }, { root: this.grid, rootMargin: '0px 0px 900px 0px' });
     this.pageObserver.observe(next);
+    // Fetch one page ahead as the user reaches the last loaded page.
+    const lastPageStart = this.grid.querySelector(`.pw-tile[data-index="${this.photos.length - 120}"]`);
+    if (lastPageStart) this.pageObserver.observe(lastPageStart);
+  }
+  onResize(): void {
+    super.onResize();
+    if (this.grid) this.loadVisibleThumbnails();
+  }
+  private resetThumbnailQueue(): void {
+    this.observer?.disconnect();
+    this.nearbyTiles.clear();
+    this.pendingTiles.clear();
+    this.nextBackgroundIndex = 0;
+  }
+  private loadVisibleThumbnails(): void {
+    if (this.mode !== 'grid' || !this.pendingTiles.size || this.readingTiles >= 3) return;
+    const bounds = this.grid.getBoundingClientRect();
+    if (!bounds.height || !bounds.width) return;
+    const nearby = [...this.nearbyTiles].map(tile => {
+      const rect = tile.getBoundingClientRect();
+      return { tile, distance: Math.max(0, bounds.top - rect.bottom, rect.top - bounds.bottom) };
+    }).filter(entry => entry.distance <= 250).sort((a, b) => a.distance - b.distance);
+    while (this.readingTiles < 3 && this.pendingTiles.size) {
+      let tile = nearby.shift()?.tile;
+      const background = !tile;
+      if (!tile) {
+        // One offscreen read leaves two slots free when the user scrolls.
+        if (this.readingBackground) break;
+        while (this.nextBackgroundIndex < this.photos.length && !this.pendingTiles.has(this.nextBackgroundIndex)) this.nextBackgroundIndex++;
+        tile = this.pendingTiles.get(this.nextBackgroundIndex) ?? this.pendingTiles.values().next().value;
+      }
+      if (!tile) break;
+      const index = Number(tile.dataset.index);
+      this.pendingTiles.delete(index);
+      this.nearbyTiles.delete(tile);
+      this.observer?.unobserve(tile);
+      const photo = this.photos[index];
+      if (!tile.isConnected || !photo) continue;
+      this.readingTiles++;
+      if (background) this.readingBackground = true;
+      void this.thumbnails.get(photo).then(url => {
+        if (!tile.isConnected) return;
+        const img = tile.querySelector('img');
+        if (img) { img.src = url; img.alt = photo.name; }
+        tile.querySelector('.pw-thumb-placeholder')?.remove();
+      }).catch(error => {
+        const hint = tile.querySelector<HTMLElement>('.pw-thumb-placeholder');
+        if (hint && tile.isConnected) { hint.textContent = this.plugin.online ? 'Preview unavailable' : 'Not cached'; hint.title = String(error); }
+      }).finally(() => {
+        this.readingTiles--;
+        if (background) this.readingBackground = false;
+        this.loadVisibleThumbnails();
+      });
+    }
   }
   private renderGrid(reset = false): void {
     this.grid.style.setProperty('--pw-thumbnail-size', this.plugin.settings.thumbnailSize + 'px');
-    if (reset) { this.observer?.disconnect(); this.grid.empty(); }
+    if (reset) { this.resetThumbnailQueue(); this.grid.empty(); }
     this.grid.querySelector('.pw-load-more')?.remove();
     if (!this.observer) this.observer = new IntersectionObserver(entries => {
-      for (const entry of entries) if (entry.isIntersecting) {
-        this.observer?.unobserve(entry.target);
-        const id = Number((entry.target as HTMLElement).dataset.id), photo = this.photos.find(p => p.id === id);
-        if (!photo) continue;
-        void this.thumbnails.get(photo).then(url => {
-          if (!entry.target.isConnected) return;
-          const img = entry.target.querySelector('img'); if (img) { img.src = url; img.alt = photo.name; }
-          entry.target.querySelector('.pw-thumb-placeholder')?.remove();
-        }).catch(error => { if (entry.target.isConnected) { const hint = entry.target.querySelector('.pw-thumb-placeholder'); if (hint) { hint.textContent = photo.path ? 'Preview unavailable' : 'Map collection'; (hint as HTMLElement).title = String(error); } } });
+      for (const entry of entries) {
+        const tile = entry.target as HTMLElement;
+        const index = Number(tile.dataset.index);
+        if (this.pendingTiles.get(index) !== tile) continue;
+        if (entry.isIntersecting) {
+          this.nearbyTiles.add(tile);
+          this.nextBackgroundIndex = index;
+        } else this.nearbyTiles.delete(tile);
       }
-    }, { root: this.grid, rootMargin: '250px' });
+      this.loadVisibleThumbnails();
+    }, { root: this.grid, rootMargin: '250px 0px' });
     const existing = new Set([...this.grid.querySelectorAll<HTMLElement>('.pw-tile')].map(el => Number(el.dataset.id)));
     let previousFolder: string | undefined;
-    for (const photo of this.photos) {
+    for (const [index, photo] of this.photos.entries()) {
       const folder = photo.path ? dirname(photo.path) : photo.relativePath;
       const beginsFolder = folder !== previousFolder; previousFolder = folder;
       if (existing.has(photo.id)) continue;
@@ -489,7 +596,7 @@ export class BrowserView extends PhotoView {
         const rel = relative(this.filters.folderAbsolute, folder);
         this.grid.createEl('h3', { cls: 'pw-folder-divider', text: rel || basename(this.filters.folderAbsolute), attr: { title: folder } });
       }
-      const tile = this.grid.createDiv('pw-tile'); tile.dataset.id = String(photo.id); tile.tabIndex = 0; tile.draggable = false;
+      const tile = this.grid.createDiv('pw-tile'); tile.dataset.id = String(photo.id); tile.dataset.index = String(index); tile.tabIndex = 0; tile.draggable = false;
       tile.setAttribute('role', 'option'); tile.setAttribute('aria-selected', String(this.selected.has(photo.id))); tile.setAttribute('aria-label', photo.name);
       const image = tile.createDiv('pw-thumb'); image.createEl('img', { attr: { alt: '', draggable: 'false' } }); image.createSpan({ cls: 'pw-thumb-placeholder', text: 'Loading…' });
       tile.createDiv({ cls: 'pw-tile-name', text: photo.name });
@@ -531,15 +638,18 @@ export class BrowserView extends PhotoView {
         }
         ghost.style.left = event.clientX + 14 + 'px'; ghost.style.top = event.clientY + 14 + 'px';
         target?.removeClass('pw-drop-target');
-        target = tile.ownerDocument.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('.pw-tag-row') ?? null;
-        if (target && target.dataset.catalog === this.plugin.catalog?.key) { target.addClass('pw-drop-target'); ghost.setText(`Add ${this.selected.size} photos to ${target.dataset.photoTag}`); }
+        target = tile.ownerDocument.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('.pw-tag-row, .pw-folder-row') ?? null;
+        if (target && target.dataset.catalog === this.plugin.catalog?.key) { target.addClass('pw-drop-target'); ghost.setText(target.dataset.photoFolder ? 'Move photos here…' : `Add ${this.selected.size} photos to ${target.dataset.photoTag}`); }
       };
       const finish = (event: MouseEvent) => {
         const moved = origin && Math.hypot(event.clientX - origin.x, event.clientY - origin.y) >= 6;
         if (moved) {
-          const destination = tile.ownerDocument.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('.pw-tag-row');
+          const destination = tile.ownerDocument.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('.pw-tag-row, .pw-folder-row');
           if (!this.selected.has(photo.id)) { this.selected = new Set([photo.id]); this.current = photo; this.selectionChanged(); }
           if (destination && destination.dataset.catalog === this.plugin.catalog?.key && destination.dataset.photoTag) void this.plugin.apply({ addTags: [destination.dataset.photoTag] }, [...this.selected]);
+          if (destination?.dataset.photoFolder && destination.dataset.catalog === this.plugin.catalog?.key) {
+            this.plugin.copyPhotos([...this.selected], true); this.plugin.pastePhotos(destination.dataset.photoFolder);
+          }
           suppressClick = true;
         }
         cleanup();
@@ -548,11 +658,14 @@ export class BrowserView extends PhotoView {
         if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); void this.openPhoto(photo); }
         if (event.key === ' ') { event.preventDefault(); event.stopPropagation(); this.selected = toggleSelection(this.selected, this.photos.map(p => p.id), photo.id, this.anchor, event.shiftKey, event.metaKey || event.ctrlKey); this.current = photo; this.selectionChanged(); }
       });
+      this.pendingTiles.set(index, tile);
       this.observer.observe(tile);
     }
     if (this.hasMore) button(this.grid, 'Load next 120 photos', () => { void this.loadMore(); }).addClass('pw-load-more');
     this.selectionChanged(false);
     this.observeNextPage();
+    // Obsidian can defer intersection notifications while its window is in the background.
+    this.loadVisibleThumbnails();
   }
   refreshEditedThumbnails(): void { if (this.mode !== 'grid') return; const scroll = this.grid.scrollTop; this.renderGrid(true); this.grid.scrollTop = scroll; }
   selectionChanged(emit = true): void {
@@ -569,6 +682,7 @@ export class BrowserView extends PhotoView {
     }
   }
   async openPhoto(photo: Photo): Promise<void> {
+    if (!this.plugin.online) { new Notice('Connect the photo drive to open the original.'); return; }
     if (this.plugin.busy) return;
     if (this.recipeTimer) { clearTimeout(this.recipeTimer); this.recipeTimer = null; }
     if (this.current && this.mode === 'preview') await this.plugin.saveRecipe(this.current.id, this.recipe, this.recipeCatalog);
@@ -621,7 +735,7 @@ export class BrowserView extends PhotoView {
     if (this.renderTimer) { clearTimeout(this.renderTimer); this.renderTimer = null; }
     this.recipe = freshRecipe(); this.history = []; this.future = []; this.cropMode = false; this.cropDraft = null;
   }
-  clearThumbnailCache(): void { this.thumbnails.dispose(); this.thumbnails = new ThumbnailCache(this.plugin.bridge, photo => this.plugin.settings.recipes[this.plugin.recipeKey(photo.id)]); }
+  clearThumbnailCache(): void { this.thumbnails.dispose(); this.thumbnails = new ThumbnailCache(this.plugin.bridge, photo => this.plugin.settings.recipes[this.plugin.recipeKey(photo.id)], () => this.plugin.settings.cacheThumbnails); }
   async saveEdits(): Promise<void> { try { await saveEdits(this.plugin, this); } catch (error) { this.plugin.fail(error); } }
   async undoSavedEdits(): Promise<void> { await undoSavedEdits(this.plugin, this); }
   async undoEdit(): Promise<void> {
@@ -659,20 +773,20 @@ export class BrowserView extends PhotoView {
     event.preventDefault();
     const invoke = (action: () => Promise<void>) => { void action().catch(error => this.plugin.fail(error)); };
     new Menu()
-      .addItem(i => i.setTitle('Open With Explorer').setIcon('folder-open').setDisabled(!photo.path).onClick(() => invoke(() => revealPhoto(photo.path!))))
-      .addItem(i => i.setTitle('Open with default application').setIcon('external-link').setDisabled(!photo.path).onClick(() => invoke(() => openPhotoDefault(photo.path!))))
-      .addItem(i => i.setTitle('Open With App').setIcon('app-window').setDisabled(!photo.path).onClick(() => invoke(() => openPhotoWith(photo.path!, this.app))))
+      .addItem(i => i.setTitle('Open With Explorer').setIcon('folder-open').setDisabled(!this.plugin.online || !photo.path).onClick(() => invoke(() => revealPhoto(photo.path!))))
+      .addItem(i => i.setTitle('Open with default application').setIcon('external-link').setDisabled(!this.plugin.online || !photo.path).onClick(() => invoke(() => openPhotoDefault(photo.path!))))
+      .addItem(i => i.setTitle('Open With App').setIcon('app-window').setDisabled(!this.plugin.online || !photo.path).onClick(() => invoke(() => openPhotoWith(photo.path!, this.app))))
       .addSeparator()
       .addItem(i => i.setTitle('Cut').setIcon('scissors').onClick(() => this.plugin.copyPhotos([...this.selected], true)))
       .addItem(i => i.setTitle('Copy').setIcon('copy').onClick(() => this.plugin.copyPhotos([...this.selected])))
-      .addItem(i => i.setTitle('Paste').setIcon('clipboard-paste').setDisabled(!this.plugin.clipboard || !photo.path).onClick(() => this.plugin.pastePhotos(dirname(photo.path!))))
+      .addItem(i => i.setTitle('Paste').setIcon('clipboard-paste').setDisabled(!this.plugin.online || !this.plugin.clipboard || !photo.path).onClick(() => this.plugin.pastePhotos(dirname(photo.path!))))
       .addItem(i => i.setTitle('Rename').setIcon('pencil').onClick(() => this.plugin.renamePhoto(photo)))
       .addItem(i => i.setTitle('Delete').setIcon('trash-2').onClick(() => this.plugin.deletePhotos([...this.selected])))
       .addSeparator()
       .addItem(i => i.setTitle('I’m Feeling Lucky').setIcon('wand-sparkles').onClick(() => { if (this.mode === 'preview') { this.commitRecipe({ ...this.recipe, auto: 100 }); this.plugin.emit('selection'); } else void this.plugin.luckyBatch(); }))
       .addItem(i => i.setTitle('Export photos…').setIcon('download').onClick(() => this.plugin.exportPhotos()))
       .addItem(i => i.setTitle('Rotate').setIcon('rotate-cw').onClick(() => { void this.rotateSelected(); }))
-      .addItem(i => i.setTitle('Identify people').setIcon('users').setDisabled(!photo.path).onClick(() => new IdentifyPeople(this.plugin, this, photo).open()))
+      .addItem(i => i.setTitle('Identify people').setIcon('users').setDisabled(!this.plugin.online || !photo.path).onClick(() => new IdentifyPeople(this.plugin, this, photo).open()))
       .addItem(i => i.setTitle('Add Tag').setIcon('tags').onClick(() => this.plugin.tagPrompt()))
       .addItem(i => i.setTitle('Create photo note').setIcon('file-plus').onClick(() => invoke(() => this.plugin.createPhotoNote(photo))))
       .addItem(i => i.setTitle(this.mode === 'preview' ? 'Return to thumbnails' : 'Open preview').setIcon('image').onClick(() => { if (this.mode === 'preview') this.showGrid(); else void this.openPhoto(photo); }))
@@ -799,17 +913,20 @@ export class InspectorView extends PhotoView {
         d.onChange(value => { if (value !== 'mixed') void this.plugin.apply({ [key]: Number(value) }); });
       });
     }
-    const commonTags = photo.tags.filter(tag => selected.every(p => p.tags.includes(tag)));
+    const drafts = this.plugin.catalog?.tagDrafts ?? {};
+    const tagsFor = (p: Photo) => drafts[p.id] ?? p.tags;
+    const commonTags = tagsFor(photo).filter(tag => selected.every(p => tagsFor(p).includes(tag)));
     this.contentEl.createEl('p', { cls: 'pw-eyebrow', text: multiple ? 'Shared tags' : 'Tags' });
     const tags = this.contentEl.createDiv('pw-tag-chips');
     for (const tag of commonTags) button(tags, tag + ' ×', () => { void this.plugin.apply({ removeTags: [tag] }); }, `Remove ${tag} from selection`).addClass('pw-tag-chip');
     button(tags, '+ Add tags', () => this.plugin.tagPrompt());
-    if (multiple && selected.some(p => p.tags.length !== commonTags.length)) this.contentEl.createEl('p', { cls: 'pw-hint', text: 'Some photos have additional tags. Existing tags are preserved.' });
+    if (multiple && selected.some(p => tagsFor(p).length !== commonTags.length)) this.contentEl.createEl('p', { cls: 'pw-hint', text: 'Some photos have additional tags. Existing tags are preserved.' });
     for (const [name, key] of [['Title', 'title'], ['Caption', 'caption']] as const) {
       const current = shared(key);
       new Setting(this.contentEl).setName(name).setDesc(current === 'mixed' ? 'Mixed values' : current || 'Not set').addButton(b => b.setButtonText('Edit').onClick(() => new TextPrompt(this.plugin, `Edit ${name.toLowerCase()}`, `Apply to ${selected.length} selected photo${multiple ? 's' : ''}.`, current === 'mixed' ? '' : current, value => { void this.plugin.apply({ [key]: value }); }).open()));
     }
-    if (selected.some(p => p.pending)) this.contentEl.createEl('p', { cls: 'pw-sync-note', text: 'Metadata saved to files' });
+    if (selected.some(p => drafts[p.id])) this.contentEl.createEl('p', { cls: 'pw-sync-note', text: 'Tag changes pending' });
+    else if (selected.some(p => p.pending)) this.contentEl.createEl('p', { cls: 'pw-sync-note', text: 'Metadata saved to files' });
     if (!multiple) button(this.contentEl, 'Create photo note', () => { void this.plugin.createPhotoNote(photo).catch(error => this.plugin.fail(error)); });
     if (browser.mode === 'preview' && !multiple) this.editor(browser);
     else if (!multiple) button(this.contentEl, 'Open preview & edit', () => { void browser.openPhoto(photo); });

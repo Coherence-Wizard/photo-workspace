@@ -121,3 +121,40 @@ test('Identify people in grid and preview reviews only the clicked photo and sav
     }});
   }
 });
+
+test('offscreen thumbnails keep loading at rest and a scroll can start visible reads immediately', async () => {
+  const { View } = loadViews();
+  const view = new View({}, {});
+  view.grid = { getBoundingClientRect: () => ({top: 0, bottom: 100, height: 100, width: 200}) };
+  const tiles = Array.from({length: 6}, (_, index) => ({
+    dataset: {index: String(index)}, isConnected: true,
+    getBoundingClientRect: () => ({top: 0, bottom: 50}), querySelector: () => null,
+  }));
+  view.photos = tiles.map((_, id) => ({id}));
+  tiles.forEach((tile, index) => view.pendingTiles.set(index, tile));
+  const started: number[] = [], finish = new Map<number, () => void>();
+  view.thumbnails = {get: ({id}: {id: number}) => new Promise<string>(resolve => {
+    started.push(id);
+    finish.set(id, () => resolve('blob:test'));
+  })};
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+
+  view.loadVisibleThumbnails();
+  assert.deepEqual(started, [0]);
+  view.nearbyTiles.add(tiles[3]); view.nearbyTiles.add(tiles[4]);
+  view.loadVisibleThumbnails();
+  assert.deepEqual(started, [0, 3, 4]);
+  finish.get(0)!(); await tick();
+  assert.deepEqual(started, [0, 3, 4, 1]);
+  finish.get(1)!(); await tick();
+  assert.deepEqual(started, [0, 3, 4, 1, 2]);
+  view.mode = 'preview';
+  for (const id of [2, 3, 4]) finish.get(id)!();
+  await tick();
+  assert.equal(started.length, 5);
+  view.mode = 'grid';
+  view.loadVisibleThumbnails();
+  finish.get(5)!(); await tick();
+  assert.equal(view.pendingTiles.size, 0);
+  assert.equal(view.readingTiles, 0);
+});

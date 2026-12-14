@@ -18,10 +18,16 @@ Tag entry uses Obsidian suggestions. Enter selects a suggestion or queues typed 
 
 `src/system.ts` handles reveal/open-with and system Trash. `src/export.ts` supports selection, filter, tag, and folder exports with conditional controls and proportional resize. Rendered JPEG/PNG/WebP metadata is normalized and stale face-region geometry removed. `src/encoding.ts` verifies the encoder MIME type and flattens JPEG transparency to white. `src/copy-original.ts` copies untouched originals and existing sidecars byte-for-byte with exclusive destination creation and rollback on collisions.
 
+## Local and external libraries
+
+Catalog and query actions open the existing SQLite file without invoking discovery. The drive probe is independent of catalog startup. A missing index requires an explicit scan. The folder sidebar builds intermediate nodes from catalog counts and enumerates additional children on demand. One nonrecursive watcher tracks the selected directory. A partial scan restricts reconciliation to direct files, preserving sibling and descendant records. Directory enumeration errors abort processing before deletion checks.
+
+A migrated database may pin the original 24-character catalog ID in Settings.CoherenceCatalogId to retain note links, saved adjustments, and analysis identity. When moving a journal, verify backup hashes and rebase backup paths only. Original photo and sidecar paths stay unchanged.
+
 ## Extension paths
 
 - Timeline: date-group queries with shared selection and inspector.
-- Faces: an explicit region/person metadata adapter; no recognition is currently implemented.
+- Faces: extend the optional local recognition helper with portable face-region metadata.
 - Map: coordinate queries and explicit provider selection before using any remote map service.
 - More formats and color depth: replace the renderer without silently changing existing recipe semantics.
 - Vault-tag mappings: explicit mappings between Markdown tags and image metadata tags.

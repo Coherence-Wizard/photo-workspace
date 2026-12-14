@@ -2,13 +2,14 @@ export const COLORS = ['None', 'Red', 'Orange', 'Yellow', 'Green', 'Blue', 'Mage
 export const PICKS = ['None', 'Rejected', 'Pending', 'Accepted'];
 export interface Photo {
   id: number; name: string; albumId: number; rootId: number; relativePath: string;
-  fileSize: number; rating: number; color: number; pick: number; date: string | null;
+  thumbnailRevision?: string; fileSize: number; rating: number; color: number; pick: number; date: string | null;
   width: number; height: number; format: string; camera: string; lens: string;
   hasGps: boolean; title: string; caption: string; tags: string[]; pending: boolean; path: string | null;
 }
 export interface Root { id: number; label: string; path: string; online: boolean; suggestions: string[]; }
 export interface ScanReport { found: number; read: number; unchanged: number; failed: number; errors: string[]; }
 export interface CatalogInfo {
+  tagDrafts: Record<number, string[]>;
   tagCounts: Record<string, number>; folderCounts: Record<string, number>; scanReport?: ScanReport;
   key: string; version: string; count: number; tags: string[]; roots: Root[];
   albums: { id: number; rootId: number; path: string }[]; pendingCount: number;
@@ -36,11 +37,16 @@ export const DEFAULT_RECIPE: Recipe = {
   crop: { x: 0, y: 0, width: 1, height: 1 }, cropRatio: 'free', auto: 0,
 };
 export interface Settings {
+  volumeIds?: Record<string,string>;
+  libraryColors?: Record<string,Record<string,string>>;
+  legacyThumbnails?: string;
+  workOffline?: boolean;
+  watchFolders: boolean;
   photoFolder: string; pythonPath: string; exiftoolPath: string;
-  writesEnabled: boolean;
+  writesEnabled: boolean; deferTags: boolean;
   writeMode: 'sidecar' | 'embedded'; sidecarNaming: 'full' | 'stem';
   folderColors: Record<string, string>;
-  includeSubfolders: boolean;
+  cacheThumbnails: boolean; includeSubfolders: boolean;
   showHiddenPhotos: boolean;
   faceReviewBatchSize: number;
   semanticResultLimit: number;
@@ -50,10 +56,10 @@ export interface Settings {
   recipes: Record<string, Recipe>; exportFolder: string; customTags: Record<string, string[]>;
 }
 export const DEFAULT_SETTINGS: Settings = {
-  photoFolder: '', pythonPath: '', exiftoolPath: '', writesEnabled: false,
+  watchFolders: true, photoFolder: '', pythonPath: '', exiftoolPath: '', writesEnabled: false, deferTags: false,
   showHiddenPhotos: false, faceReviewBatchSize: 48,
   semanticResultLimit: 500,
-  folderColors: {}, includeSubfolders: true, writeMode: 'embedded', sidecarNaming: 'full', thumbnailSize: 180,
+  folderColors: {}, cacheThumbnails: true, includeSubfolders: true, writeMode: 'embedded', sidecarNaming: 'full', thumbnailSize: 180,
   savedFilters: [], recipes: {}, exportFolder: 'Photo exports', customTags: {},
 };
 export type MetadataPatch = Partial<Pick<Photo, 'rating' | 'color' | 'pick' | 'title' | 'caption'>> & { addTags?: string[]; removeTags?: string[] };

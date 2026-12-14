@@ -193,7 +193,7 @@ export class FaceReview extends ItemView {
             }
             total -= count;
             if (token === this.revision) showCount(total);
-            const message = 'Tagged ' + count + (count === 1 ? ' face in ' : ' faces in ') + reply.saved.length + (reply.saved.length === 1 ? ' photo.' : ' photos.');
+            const message = (this.plugin.settings.deferTags ? 'Queued tags for ' : 'Tagged ') + count + (count === 1 ? ' face in ' : ' faces in ') + reply.saved.length + (reply.saved.length === 1 ? ' photo.' : ' photos.');
             status.setText(message);
             for (const error of reply.errors) status.createDiv({text:basename(result.faces.find(f => f.id === error.id)!.path) + ' — ' + error.message});
             if (reply.saved.length && collection === this.plugin.connectionKey()) {
@@ -201,7 +201,7 @@ export class FaceReview extends ItemView {
               progressText.setText(refreshing);
               this.plugin.setFaceTagStatus(refreshing);
               this.plugin.catalog = await this.plugin.bridge.run('catalog');
-              this.plugin.emit('tags'); this.plugin.emit('faces-confirmed');
+              this.plugin.emit('tags'); this.plugin.emit('selection'); this.plugin.emit('faces-confirmed');
               if (reply.errors.length && token === this.revision) {
                 const recount = await this.plugin.bridge.run<Matches>('advanced-face-matches',{feature:'people',name,fuzz,countOnly:true});
                 total = recount.total;

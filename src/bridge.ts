@@ -11,12 +11,16 @@ const bridgeSource = baseSource.replace("if __name__ == '__main__':", () => adva
 import type { Settings } from './types';
 
 export class Bridge {
+  online = false;
+  private probeChild?: ChildProcessWithoutNullStreams;
+  get previousCache(): string | undefined { return this.settings().legacyThumbnails; }
   private children = new Set<ChildProcessWithoutNullStreams>();
   private python = '';
   private helper: Promise<string> | null = null;
   constructor(private settings: () => Settings, readonly dataDir: string, private vaultDir: string) {}
 
   async run<T>(action: string, payload: Record<string, unknown> = {}, progress?: (value: { processed: number; total: number; errors: number }) => void, signal?: AbortSignal): Promise<T> {
+    if (action === 'probe' && this.probeChild) throw new Error('Waiting for the photo drive.');
     const configured = this.settings().pythonPath;
     this.checkVault();
     let helper: string;
@@ -34,7 +38,7 @@ export class Bridge {
     const candidates = advanced ? [advancedPython] : configured ? [configured] : [...new Set([this.python, ...defaults].filter(Boolean))];
     for (const command of candidates) {
       try {
-        const result = await this.execute<T>(command, helper, { action, settings: this.settings(), dataDir: this.dataDir, ...payload }, progress, signal);
+        const result = await this.execute<T>(command, helper, { action, online: this.online, settings: this.settings(), dataDir: this.dataDir, ...payload }, progress, signal);
         if (command !== advancedPython) this.python = command;
         return result;
       } catch (error) {
@@ -74,13 +78,17 @@ export class Bridge {
     return new Promise((resolve, reject) => {
       const child = spawn(command, [helper], { stdio: 'pipe', windowsHide: true, signal });
       this.children.add(child);
+      if (request.action === 'probe') {
+        this.probeChild = child;
+        child.once('close', () => { if (this.probeChild === child) this.probeChild = undefined; });
+      }
       let out = '', err = '', settled = false;
       const finish = (error?: Error, value?: T) => {
         if (settled) return;
         settled = true; clearTimeout(timer); this.children.delete(child);
         if (error) reject(error); else resolve(value as T);
       };
-      const timer = setTimeout(() => { child.kill(); finish(new Error('The local photo operation timed out. Refresh to recover any completed writes.')); }, ['scan','advanced-install','advanced-scan'].includes(String(request.action)) ? 7_200_000 : ['write','advanced-apply-faces','recover','catalog','pixel-state'].includes(String(request.action)) ? 600_000 : 120_000);
+      const timer = setTimeout(() => { child.kill(); finish(new Error('The local photo operation timed out. Refresh to recover any completed writes.')); }, request.action === 'probe' ? 9000 : ['scan','advanced-install','advanced-scan'].includes(String(request.action)) ? 7_200_000 : ['write','advanced-apply-faces','recover','catalog','pixel-state'].includes(String(request.action)) ? 600_000 : 120_000);
       child.stdout.on('data', (chunk: Buffer) => {
         out += chunk.toString('utf8');
         if (out.length > 100 * 1024 * 1024) { child.kill(); finish(new Error('Local response exceeded its size limit.')); }

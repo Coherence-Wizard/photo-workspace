@@ -61,10 +61,11 @@ export class IdentifyPeople extends Modal {
           await this.plugin.bridge.run('advanced-confirm-photo', {...target, stamp:result.stamp, names});
           saved = true;
           if (!this.closed) this.close();
-          new Notice('Saved names to ' + this.photo.name);
+          new Notice((this.plugin.settings.deferTags ? 'Confirmed names and queued tags for ' : 'Saved names to ') + this.photo.name);
           if (this.catalog === this.plugin.catalog?.key) {
             const updated = await this.plugin.bridge.run<Photo>('photo', {id:this.photo.id});
-            this.browser.updatePhoto(updated.id, {tags:updated.tags});
+            if (this.plugin.settings.deferTags) this.photo.tags = updated.tags;
+            else this.browser.updatePhoto(updated.id, {tags:updated.tags});
             this.plugin.catalog = await this.plugin.bridge.run('catalog');
             this.plugin.emit('tags'); this.plugin.emit('selection'); this.plugin.emit('faces-confirmed');
           }

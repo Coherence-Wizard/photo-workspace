@@ -373,7 +373,7 @@ class AnalysisView extends ItemView {
         if (this.contentEl.isConnected) await this.show(true);
         if (action === 'advanced-name') {
           this.plugin.catalog = await this.plugin.bridge.run('catalog');
-          this.plugin.emit('tags');
+          this.plugin.emit('tags'); this.plugin.emit('selection');
         }
       } catch (e) { this.showProblem(e); }
       finally { this.plugin.busy = false; skip.disabled = confirm.disabled = false; }

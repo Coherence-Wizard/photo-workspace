@@ -41,6 +41,51 @@ class CatalogTests(unittest.TestCase):
         self.require_exiftool()
         return self.call('write', ids=ids or [1], patch=patch, batch='test-batch')
 
+    def test_tag_drafts_merge_filter_cancel_and_commit_without_early_writes(self):
+        self.settings.update(deferTags=True, writeMode='embedded')
+        source = self.directory / 'Collection' / 'Landscape-01.png'
+        original = source.read_bytes()
+        self.call('queue-tags', ids=[1, 2, 1], patch={'addTags': ['Art/Print']})
+        self.call('queue-tags', ids=[1], patch={'addTags': ['Travel']})
+        self.call('queue-tags', ids=[2], patch={'removeTags': ['Art/Print']})
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(self.call('tag-ids', tag='Art'), [1])
+        self.assertEqual(self.call('catalog')['tagCounts']['Art'], 1)
+        self.assertEqual(list(self.call('catalog')['tagDrafts']), [1])
+        self.assertEqual([p['id'] for p in self.call('query', filters={'tag': 'Travel'})['photos']], [1])
+        self.call('queue-tags', ids=[1], patch={}, tagChange={'from': 'Art', 'to': 'Work'})
+        self.assertEqual(self.call('tag-ids', tag='Art'), [])
+        self.assertFalse(self.call('photo', id=1)['pending'])
+        self.assertEqual(source.read_bytes(), original)
+        self.assertFalse(self.write({'rating': 4})['errors'])
+        def disk_tags():
+            return json.loads(bridge.exif(self.require_exiftool(), ['-j', '-XMP-digiKam:TagsList', str(source)]))[0].get('TagsList', [])
+        self.assertNotIn('Travel', disk_tags())
+        self.assertIn('Travel', self.call('photo', id=1)['tags'])
+        result = self.call('write', ids=[1], patch={}, batch='commit', applyDrafts=True)
+        self.assertEqual(result['errors'], [])
+        self.assertIn('Travel', disk_tags())
+        self.assertIn('Work/Print', disk_tags())
+        self.assertEqual(self.call('catalog')['tagDrafts'], {})
+        self.assertEqual(self.call('photo', id=1)['rating'], 4)
+
+    def test_tag_draft_failures_stay_queued_and_can_be_retried(self):
+        self.require_exiftool()
+        self.settings.update(deferTags=True)
+        self.call('queue-tags', ids=[1, 2, 3], patch={'addTags': ['Family']})
+        missing = self.directory / 'Collection' / 'Landscape-02.png'
+        moved = missing.with_suffix('.offline')
+        missing.rename(moved)
+        result = self.call('write', ids=[1, 2], patch={}, batch='partial', applyDrafts=True)
+        self.assertEqual([r['id'] for r in result['successes']], [1])
+        self.assertEqual([r['id'] for r in result['errors']], [2])
+        self.assertEqual(set(self.call('catalog')['tagDrafts']), {2, 3})
+        moved.rename(missing)
+        self.assertFalse(self.call('write', ids=[2], patch={}, batch='retry', applyDrafts=True)['errors'])
+        self.call('discard-tags', ids=[3])
+        self.assertEqual(self.call('tag-ids', tag='Family'), [1, 2])
+        self.assertEqual(self.call('catalog')['tagDrafts'], {})
+
     def test_external_database_settings_cannot_select_a_photo_source(self):
         settings = {**self.settings, 'photoFolder': '', 'sourceMode': 'digikam'}
         with self.assertRaisesRegex(ValueError, 'photo folder'):
@@ -325,6 +370,17 @@ class CatalogTests(unittest.TestCase):
         self.assertIn('no sidecar was created', result['errors'][0]['error'])
         self.assertEqual(renamed.read_bytes(), before)
         self.assertEqual(list(renamed.parent.glob('*.xmp')), [])
+
+    def test_thumbnail_revision_is_stable_until_the_source_changes(self):
+        self.call('scan')
+        photo = self.call('query', filters={})['photos'][0]
+        revision = photo['thumbnailRevision']
+        self.assertEqual(self.call('photo', id=photo['id'])['thumbnailRevision'], revision)
+        source = Path(photo['path'])
+        stat = source.stat()
+        os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+        self.call('scan')
+        self.assertNotEqual(self.call('photo', id=photo['id'])['thumbnailRevision'], revision)
 
     def test_mixed_embedded_batch_skips_nef_and_tags_both_pngs(self):
         self.settings['writeMode'] = 'embedded'

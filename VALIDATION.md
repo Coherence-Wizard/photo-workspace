@@ -1,6 +1,8 @@
 # Release validation
 
-Version 0.0.5 adds thumbnail keyboard controls, original-file saves with recovery, export format choices, and collapsible adjustment controls to the desktop beta with keyboard tag submission, adjustable crop handles, clockwise rotation, and folder-only photo libraries.
+Version 0.2.0 adds local catalog startup, external folders, drive checks, selective refresh, and offline browsing. Regression tests cover disconnected catalogs, volume mismatch, draft tags, partial scans, directory failures, and migrated IDs.
+
+Version 0.0.5 added thumbnail keyboard controls, original-file saves with recovery, export format choices, and collapsible adjustment controls to the desktop beta with keyboard tag submission, adjustable crop handles, clockwise rotation, and folder-only photo libraries.
 
 Automated tests use disposable generated PNGs and a plugin-owned SQLite index. ExifTool must be installed; integration tests are skipped otherwise.
 

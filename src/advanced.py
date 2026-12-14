@@ -388,7 +388,11 @@ def confirm_photo_names(db, cat, iid, names, batch, reviewed=None):
             raise ValueError('A selected face was excluded for this person. Reopen the review.')
     if reviewed is not None and reviewed != indexed:
         raise ValueError('Photo changed. Reopen the review.')
-    cat.write(iid, {'addTags':['People/' + name for name in sorted(set(names.values()))]}, batch)
+    patch = {'addTags': ['People/' + name for name in sorted(set(names.values()))]}
+    if cat.settings.get('deferTags'):
+        cat.queue_tags([iid], patch)
+    else:
+        cat.write(iid, patch, batch)
     db.executemany('INSERT OR REPLACE INTO labels VALUES (?,?,?)', [(iid,key,name) for key,name in names.items()])
     db.execute("UPDATE items SET stamp=? WHERE feature='people' AND id=?", (adv_stamp(path),iid))
 

@@ -361,3 +361,9 @@ class AdvancedTests(unittest.TestCase):
                     more = run('advanced-face-matches',name='Alex',after=[last['id'],last['key']])
                     self.assertEqual(len(more['faces']), min(expected,51-expected))
                     self.assertNotIn(last['key'],[f['key'] for f in more['faces'] if f['id']==last['id']])
+
+            # Confirmation trains recognition now, but the keyword can be written later.
+            req['settings'].update(deferTags=True, writesEnabled=True)
+            run('advanced-name', id=4, key='1', name='Alex')
+            self.assertEqual(paths[4].read_bytes(), original)
+            self.assertIn('People/Alex', run('catalog')['tagDrafts'][4])
