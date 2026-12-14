@@ -563,9 +563,12 @@ class Catalog:
                 params.append(int(filters[key]))
         group = ''
         if filters.get('folderAbsolute'):
-            folder = os.path.normcase(os.path.abspath(filters['folderAbsolute']))
+            folder = os.path.abspath(filters['folderAbsolute'])
             if not folder.startswith('/Volumes/'):
                 folder = str(Path(folder).resolve())
+            # Windows resolves short names and restores the original case.
+            # Normalize after resolution to match photo_folder's lookup keys.
+            folder = os.path.normcase(folder)
             prefix = folder.rstrip(os.sep) + os.sep
             recursive = filters.get('folderRecursive', True)
             def matches(path):

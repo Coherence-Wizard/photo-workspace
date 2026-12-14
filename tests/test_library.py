@@ -1,5 +1,6 @@
 from test_bridge import bridge, fixture
 from pathlib import Path
+from contextlib import closing
 import json, sqlite3, tempfile, unittest
 from unittest.mock import patch
 
@@ -56,7 +57,7 @@ class LocalLibrary(unittest.TestCase):
 
     def test_migrated_id_and_failed_walk(self):
         key = 'b'*24
-        with sqlite3.connect(self.settings['databasePath']) as db:
+        with closing(sqlite3.connect(self.settings['databasePath'])) as db, db:
             db.execute("INSERT INTO Settings VALUES ('CoherenceCatalogId',?)",(key,))
         self.assertEqual(self.call('catalog')['key'],key)
         def broken(*args,**kw):
